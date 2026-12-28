@@ -28,3 +28,31 @@ jobs:
       - name: Validate browser scripts
         if: hashFiles('browser/*.js') != ''
         run: for f in browser/*.js; do node --check "$f"; done
+      - name: Test repeated subscription checks
+        if: hashFiles('tools/check_automation.py') != ''
+        run: python tools/check_automation.py
+      - name: Check plugin archive
+        run: |
+          python tools/package.py
+          cd dist
+          sha256sum -c *.sha256
+          tar -xzf *.tar.gz
+          python madn.ytdlp/main.py list
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Publish verified plugin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 tools/package.py "$TAG"
+          gh release create "$TAG" dist/*.tar.gz dist/*.sha256 --verify-tag \
+            --title "Omarchy yt-dlp Advanced $TAG" --notes-file RELEASE.md -R "$GITHUB_REPOSITORY"

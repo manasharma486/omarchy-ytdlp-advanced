@@ -20,7 +20,7 @@ class Parser(argparse.ArgumentParser):
 def parse_args():
     parser = Parser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("list", "worker", "stats", "clear"):
+    for name in ("list", "worker", "stats", "clear", "default-dest"):
         commands.add_parser(name)
     for name in ("pause", "resume", "retry", "cancel", "remove", "open", "folder", "move"):
         action = commands.add_parser(name)
@@ -128,7 +128,23 @@ def inspect(url, options):
     return {"title": str(data.get("title") or "")[:512], "formats": formats}
 
 
+def default_dest():
+    """Use the desktop download directory for every new job, including automation."""
+    try:
+        path = subprocess.check_output(["xdg-user-dir", "DOWNLOAD"], text=True,
+                                       stderr=subprocess.DEVNULL, timeout=2).strip()
+        if os.path.isabs(path) and Path(path) != Path.home():
+            return path
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return str(Path.home() / "Downloads")
+
+
 def run(command, **kwargs):
+    if command == "default-dest":
+        return {"dest": default_dest()}
+    if command == "add" and "dest" not in kwargs["options"]:
+        kwargs["options"]["dest"] = default_dest()
     if command == "folders":
         return folders(**kwargs)
     if command == "inspect":
@@ -142,7 +158,7 @@ def run(command, **kwargs):
         target = Path(job.get("path") or "")
         if command == "folder":
             target = target.parent if target.is_absolute() else Path(
-                job["options"].get("dest") or Path.home() / "Downloads")
+                job["options"].get("dest") or default_dest())
             if not target.is_absolute() or not target.is_dir():
                 raise ValueError("Folder not found")
         elif job["status"] != "completed" or not target.is_absolute() or not target.is_file():

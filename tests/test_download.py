@@ -53,6 +53,7 @@ class DownloadOptions(unittest.TestCase):
             {"headers": {"Cookie": "bad"}}, {"headers": {"X-Test": "ok\r\nHost: other"}},
             {"dest": "../foo"}, {"archive": "file"}, {"filename": "../bad.%(ext)s"},
             {"browser": "chrome", "profile": "work::all"}, {"browser": "chrome:bad"},
+            {"section": "15-10"}, {"section": "2:80-5:00"}, {"playlist": True, "playlist_items": "1-4:2"},
             {"section": "0-10", "duration": 5}, {"playlist": True, "playlist_items": "*"},
             {"mode": "subtitles", "languages": "(a+)+"}, {"duration": -1}, {"engine": "/bin/sh"},
             {"url": "ignored"}, {"speed": ["turbo"]}, {"cookies_file": str(self.root)}
@@ -87,7 +88,7 @@ class DownloadOptions(unittest.TestCase):
 
     def test_captions(self):
         for mode in ("subtitles", "transcript"):
-            args = build_args(URL, {"mode": mode, "languages": "en,hi", "sub_format": "ass"})
+            args = build_args(URL, {"mode": mode, "languages": "en, hi", "sub_format": "ass"})
             self.assertIn("--skip-download", args)
             self.assertIn("--write-subs", args)
             self.assertIn("--write-auto-subs", args)
@@ -110,12 +111,54 @@ class DownloadOptions(unittest.TestCase):
         args = build_args(URL, {"live": True, "wait_for_video": 90, "duration": 3600})
         self.assertEqual(flag(args, "--download-sections"), "*0-3600")
 
+    def test_supplementary_subscription(self):
+        path = self.root / "madn.ytdlp" / "archive-12345678abcdef09.txt"
+        for mode in ("subtitles", "transcript", "metadata", "thumbnail"):
+            args = build_args(URL, {"mode": mode, "playlist": True, "archive": str(path)})
+            self.assertEqual(flag(args, "--download-archive"), str(path))
+            self.assertIn("--force-write-archive", args)
+
     def test_subscription(self):
         args = build_args(URL, {"playlist": True, "playlist_items": "1:30", "min_duration": 60,
                                  "archive": "/tmp/seen", "title_contains": "A&B", "dateafter": "20250101"})
         self.assertEqual(flag(args, "--download-archive"), "/tmp/seen")
         self.assertEqual(flag(args, "--match-filters"), r'title*="A\&B" & duration>=60')
         self.assertEqual(flag(args, "--playlist-items"), "1:30")
+
+    def test_media_guardrails(self):
+        for opts in ({"mode": "audio", "normalize": True},
+                     {"mode": "audio", "audio_format": "wav", "embed_thumbnail": True},
+                     {"container": "webm", "embed_thumbnail": True},
+                     {"container": "webm", "codec": "h264"}, {"container": "mov", "codec": "av1"},
+                     {"title_contains": "test\\"}, {"live_from_start": True, "duration": 120},
+                     {"live_from_start": True, "section": "1-2"}):
+            with self.subTest(options=opts), self.assertRaises(ValueError):
+                build_args(URL, opts)
+        args = build_args(URL, {"embed_subs": True, "dynamic_range": "hdr"})
+        self.assertEqual(flag(args, "--remux-video"), "mkv")
+        self.assertEqual(flag(args, "-S"), "hdr:dv")
+        webm = build_args(URL, {"embed_subs": True, "container": "webm"})
+        self.assertEqual(flag(webm, "--convert-subs"), "vtt")
+        self.assertIn("opus", flag(webm, "-f"))
+        for opts in ({"duration": 15}, {"section":"0-5,6-10","filename":"%(id)s.%(ext)s"}):
+            self.assertIn("%(section_start)s", flag(build_args(URL, opts), "--output"))
+        for mode in ("subtitles", "transcript", "thumbnail", "metadata"):
+            self.assertNotIn("--download-archive", build_args(URL, {"mode": mode, "archive": "/tmp/a"}))
+
+    @unittest.skipUnless(shutil.which("yt-dlp"), "yt-dlp unavailable")
+    def test_organized_folder_stays_inside_destination(self):
+        info = self.root / "example.json"
+        info.write_text(json.dumps({"id": "abc", "ext": "mp4", "title": "Example", "url": URL,
+                                    "webpage_url": URL, "extractor": "generic", "channel": "..",
+                                    "uploader": "..", "playlist_title": ".."}))
+        for organize in ("channel", "playlist"):
+            flags = build_args(URL, {"dest": str(self.root), "organize": organize})[:-2]
+            process = subprocess.run(["yt-dlp", *flags, "--load-info-json", str(info),
+                                      "--simulate", "--print", "filename"],
+                                     capture_output=True, timeout=20, text=True)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            output = Path(process.stdout.strip()).resolve()
+            self.assertEqual(output.parent.parent, self.root)
 
     @unittest.skipUnless(shutil.which("yt-dlp"), "yt-dlp unavailable")
     def test_offline_format_selection(self):
@@ -126,7 +169,7 @@ class DownloadOptions(unittest.TestCase):
                 dict(format_id="140", url=URL, ext="m4a", vcodec="none", acodec="aac"),
                 dict(format_id="22", url=URL, ext="mp4", height=720, vcodec="avc1", acodec="aac")
             ]}))
-        for opts, expected in [({"format_id":"137"}, "137+140"), ({"quality":"720"}, "22")]:
+        for opts, expected in [({"format_id":"137"}, "137+140"), ({"quality":"720"}, "22"), ({"audio_language":"hi"}, "137+140"), ({"container":"mov"}, "137+140")]:
             flags = build_args(URL, opts)[:-2]
             process = subprocess.run(["yt-dlp", *flags, "--load-info-json", str(info),
                                       "--simulate", "--print", "format_id"],

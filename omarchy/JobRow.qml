@@ -1,0 +1,88 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Layouts
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+ColumnLayout {
+  id: row
+  required property var job
+  signal action(var args)
+  readonly property string status: job.status
+  readonly property bool queued: status === "queued"
+  readonly property bool running: status === "running"
+  readonly property bool paused: status === "paused"
+  readonly property bool finished: !queued && !running && !paused
+  property bool expanded: false
+  spacing: Style.space(4)
+  required property var catalog
+
+  RowLayout {
+    Layout.fillWidth: true
+    spacing: Style.space(4)
+    ColumnLayout {
+      Layout.fillWidth: true
+      spacing: Style.space(3)
+      Label {
+        text: row.job.title || row.job.url
+        font.pixelSize: Style.font.body
+        font.bold: true
+        maximumLineCount: row.expanded ? 4 : 1
+        wrapMode: Text.WrapAnywhere
+        TapHandler { onTapped: row.expanded = !row.expanded }
+      }
+      Label {
+        opacity: 0.8
+        text: {
+          const j = row.job
+          let parts = [catalog.t(j.status)]
+          if (row.running) {
+            if (j.phase === "processing" || j.phase === "starting") parts = [catalog.t(j.phase)]
+            else if (j.progress > 0) parts = [Commons.I18n.formatNumber(j.progress, 1) + "%"]
+            if (j.item) parts.push(j.item + "/" + (j.count || "?"))
+            if (j.speed) parts.push(j.speed)
+            if (j.eta) parts.push(catalog.t("eta").arg(j.eta))
+          } else {
+            parts.push(catalog.t(j.options?.mode || "video"))
+            if (row.finished) parts.push(new Date(j.created * 1000).toLocaleString(Qt.locale(Commons.I18n.formatLocale), Locale.ShortFormat))
+          }
+          return parts.join("  ·  ")
+        }
+      }
+    }
+    Action { visible: row.queued; text: "↑"; tooltipText: catalog.t("up"); onClicked: row.action(["move", row.job.id, "up"]) }
+    Action { visible: row.queued; text: "↓"; tooltipText: catalog.t("down"); onClicked: row.action(["move", row.job.id, "down"]) }
+    Action {
+      visible: !row.finished
+      text: catalog.t(row.paused ? "resume" : "pause")
+      onClicked: row.action([row.paused ? "resume" : "pause", row.job.id])
+    }
+    Action { visible: !row.finished; text: catalog.t("cancel"); onClicked: row.action(["cancel", row.job.id]) }
+    Action { visible: row.status === "completed" && !!row.job.path; text: catalog.t("open"); onClicked: row.action(["open", row.job.id]) }
+    Action { visible: row.status === "completed"; text: catalog.t("folder"); onClicked: row.action(["folder", row.job.id]) }
+    Action { visible: row.finished; text: catalog.t("retry"); onClicked: row.action(["retry", row.job.id]) }
+    Action { visible: row.finished; text: "×"; tooltipText: catalog.t("remove"); onClicked: row.action(["remove", row.job.id]) }
+  }
+  Rectangle {
+    visible: row.running && row.job.progress > 0 && row.job.phase === "downloading"
+    Layout.fillWidth: true
+    implicitHeight: Style.space(4)
+    radius: height / 2
+    color: Qt.alpha(Commons.Color.popups.text, 0.15)
+    Rectangle {
+      width: parent.width * Math.max(0, Math.min(1, row.job.progress / 100))
+      height: parent.height
+      radius: parent.radius
+      color: Commons.Color.accent
+    }
+  }
+  Label {
+    text: row.job.error || row.job.message || ""
+    visible: text !== ""
+    maximumLineCount: row.expanded ? 16 : 2
+    wrapMode: Text.Wrap
+    TapHandler { onTapped: row.expanded = !row.expanded }
+  }
+  PanelSeparator { Layout.fillWidth: true; foreground: Commons.Color.popups.text }
+}

@@ -104,6 +104,9 @@ def _validate(o):
         o.number("quality", 1, 16384)
     if o.get("fps") not in (None, "", "auto", "best"):
         o.number("fps", 1, 480)
+    for key in ("languages", "playlist_items", "section"):
+        if o.get(key):
+            o[key] = ",".join(part.strip() for part in o[key].split(","))
     if o.get("mode") and o["mode"] != o["mode"].strip():
         raise ValueError("Invalid mode")
     if o.get("engine") and o["engine"] != o["engine"].strip():
@@ -142,7 +145,7 @@ def _common(url, options):
         a += ["--cookies-from-browser", browser]
     if o.get("cookies_file"):
         path = o.path("cookies_file")
-        if not os.path.isfile(path):
+        if not os.path.isfile(path) or os.path.islink(path):
             raise ValueError("Missing cookie file")
         a += ["--cookies", path]
     if o.get("proxy"):
@@ -197,6 +200,15 @@ def _transfer(o, a):
               "--sleep-interval", str(low), "--max-sleep-interval", high]
 
 
+def _seconds(stamp):
+    value = 0
+    for i, part in enumerate(stamp.split(":")):
+        if i and float(part) >= 60:
+            raise ValueError("Time components after a colon must be under 60")
+        value = value * 60 + float(part)
+    return value
+
+
 def _filters(o, a):
     # --no-playlist alone does not bound playlist-only links such as channel URLs.
     if not o.get("playlist"):
@@ -204,17 +216,28 @@ def _filters(o, a):
     if o.get("playlist_items"):
         if not o.get("playlist"):
             raise ValueError("Enable playlist mode to choose items")
-        item = r'[1-9]\d*(?:[-:][1-9]\d*(?::[1-9]\d*)?)?'
+        item = r'[1-9]\d{0,8}(?:-[1-9]\d{0,8}|:[1-9]\d{0,8}(?::[1-9]\d{0,8})?)?'
         a += ["--playlist-items", o.match("playlist_items", f"{item}(?:,{item})*")]
     if o.get("archive"):
         archive = Path(o.path("archive"))
         if archive.is_symlink() or (archive.exists() and not archive.is_file()):
             raise ValueError("Archive must be a regular file")
-        a += ["--download-archive", str(archive)]
+        # User archives may contain a video without its subtitles. Subscriptions
+        # have a private, per-rule archive created by extras.make_rule.
+        state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "madn.ytdlp"
+        rule_archive = archive.parent == state and re.fullmatch(r"archive-[0-9a-f]{16}\.txt", archive.name)
+        if o.get("mode") not in ("subtitles", "transcript", "thumbnail", "metadata"):
+            a += ["--download-archive", str(archive)]
+        elif rule_archive:
+            a += ["--download-archive", str(archive), "--force-write-archive"]
     if o.get("playlist_reverse") or o.get("reverse"):
         a += ["--playlist-reverse"]
     if o.get("max_downloads"):
         a += ["--max-downloads", o.number("max_downloads", 1, 100000)]
+    if o.get("min_duration") and o.get("max_duration") and int(o["min_duration"]) > int(o["max_duration"]):
+        raise ValueError("Minimum duration exceeds maximum duration")
+    if o.get("datebefore") and o.get("dateafter") and o["datebefore"] < o["dateafter"]:
+        raise ValueError("Start date follows end date")
     for key in ("dateafter", "datebefore"):
         if o.get(key):
             date = o.match(key, r'\d{8}')
@@ -222,6 +245,8 @@ def _filters(o, a):
             a += ["--" + key, date]
     conditions = []
     if o.get("title_contains"):
+        if o.text("title_contains").endswith("\\"):
+            raise ValueError("Title filter cannot end in a backslash")
         literal = o.text("title_contains").replace("&", r"\&").replace('"', r'\"')
         conditions.append(f'title*="{literal}"')
     for key, op in (("min_duration", ">="), ("max_duration", "<=")):
@@ -230,6 +255,8 @@ def _filters(o, a):
     if conditions:
         a += ["--match-filters", " & ".join(conditions)]
     if o.get("live_from_start"):
+        if o.get("section") or o.get("duration"):
+            raise ValueError("Live from start cannot be combined with a duration or clip")
         a += ["--live-from-start"]
     if o.get("wait_for_video"):
         a += ["--wait-for-video", o.number("wait_for_video", 1, 86400)]
@@ -242,6 +269,9 @@ def _filters(o, a):
         for part in o.text("section").split(","):
             if not re.fullmatch(f"{stamp}-({stamp}|inf)", part):
                 raise ValueError("Use start-end time ranges")
+            start, end = part.split("-")
+            if _seconds(start) >= _seconds(end):
+                raise ValueError("Each time range must end after its start")
             a += ["--download-sections", "*" + part]
 
 
@@ -256,10 +286,57 @@ def _subtitles(o, a, mode):
         raise ValueError("Expected subtitle languages")
     a += ["--sub-langs", "all,-live_chat" if langs == "all" else langs]
     fmt = "vtt" if mode == "transcript" else o.choice("sub_format", "srt vtt ass lrc best")
+    if mode in ("video", "video-only") and o.get("embed_subs") and o.text("container") == "webm":
+        fmt = "vtt"
     if fmt != "best":
         a += ["--sub-format", fmt + "/best", "--convert-subs", fmt]
     if o.get("embed_subs") and mode in ("video", "video-only"):
         a += ["--embed-subs"]
+
+
+def _container(o, mode):
+    if mode == "audio":
+        return ""
+    target = o.text("container")
+    if target in ("", "auto", "best", "keep"):
+        return "mkv" if o.get("embed_subs") or o.get("embed_thumbnail") else ""
+    codec = o.text("codec")
+    if target == "webm" and codec in ("avc", "h264", "h265", "hevc"):
+        raise ValueError("WebM requires VP8, VP9 or AV1 video")
+    if target == "mov" and codec in ("vp9", "vp09", "av1", "av01"):
+        raise ValueError("Choose H.264 or H.265 for MOV")
+    if target == "webm" and o.get("embed_thumbnail"):
+        raise ValueError("Choose MKV or MP4 to embed cover art")
+    return target
+
+
+def _selector(o, mode, container):
+    # Constrain both halves of a merge as well as single-file fallbacks.
+    video, audio = {
+        "webm": ("[vcodec~='^(?:vp0?[89]|av0?1)']", "[acodec~='^(?:opus|vorbis)']"),
+        "mov": ("[vcodec~='^(?:avc|h26[45]|hevc|hev1|hvc1)']", "[acodec~='^(?:aac|mp4a|alac|mp3|pcm)']"),
+    }.get(container, ("", ""))
+    if o.get("format_id"):
+        if o.get("audio_language"):
+            raise ValueError("Select a format ID or audio language")
+        selected = o.match("format_id", r'[\w][\w.-]*(?:\+[\w][\w.-]*)?')
+        if "+" in selected:
+            left, right = selected.split("+")
+            return f"{left}{video}+{right}{audio}"
+        if mode == "video":
+            return f"{selected}{video}[acodec=none]+ba{audio}/{selected}{video}{audio}"
+        return selected + video
+    if o.get("quality") not in (None, "", "best"):
+        video += "[height<=?%s]" % o.number("quality", 1, 16384)
+    if mode == "video-only":
+        return "bv" + video
+    if o.get("audio_language"):
+        lang = o.match("audio_language", r'[a-zA-Z0-9-]{1,32}')
+        audio += f"[language^=?{lang}]"
+    if mode == "audio":
+        return f"ba{audio}/b{audio}"
+    preferred = "bv" if audio else "bv*"
+    return f"{preferred}{video}+ba{audio}/b{video}{audio}"
 
 
 def _media(o, a, mode):
@@ -272,46 +349,29 @@ def _media(o, a, mode):
         else:
             _subtitles(o, a, mode)
         return
-    if o.get("format_id"):
-        selected = o.match("format_id", r'[\w][\w.-]*(?:\+[\w][\w.-]*)?')
-        if mode == "video" and "+" not in selected:
-            selected = f"{selected}[acodec=none]+ba/{selected}"
-        a += ["-f", selected]
-    elif mode == "audio":
-        a += ["-f", "ba/b"]
-    else:
-        cap = "" if o.get("quality") in (None, "", "best") else "[height<=?%s]" % o.number("quality", 1, 16384)
-        a += ["-f", f"bv{cap}" if mode == "video-only" else f"bv*{cap}+ba/b{cap}"]
-    sort = []
-    if o.get("audio_language"):
-        lang = o.match("audio_language", r'[a-zA-Z0-9-]{1,32}')
-        if o.get("format_id"):
-            raise ValueError("Select a format ID or audio language")
-        if mode == "audio":
-            a[-1] = f"ba[language^={lang}]/b[language^={lang}]"
-        elif mode == "video":
-            a[-1] = f"bv{cap}+ba[language^={lang}]/b{cap}[language^={lang}]"
+    container = _container(o, mode)
+    a += ["-f", _selector(o, mode, container)]
     if mode == "audio":
         fmt = o.choice("audio_format", "keep mp3 m4a aac opus flac wav vorbis alac")
         a += ["-x", "--audio-format", "best" if fmt == "keep" else fmt]
         if o.get("audio_bitrate"):
             a += ["--audio-quality", o.number("audio_bitrate", 8, 1024) + "K"]
         if o.get("normalize"):
-            if fmt == "keep":
-                raise ValueError("Select an audio format for normalization")
-            a += ["--postprocessor-args", "ExtractAudio+ffmpeg_o:-af loudnorm"]
+            raise ValueError("Normalization requires a separate FFmpeg re-encode")
+        if fmt == "wav" and o.get("embed_thumbnail"):
+            raise ValueError("Choose an audio format that supports embedded cover art")
     else:
+        sort = []
         if o.get("codec") not in (None, "", "auto", "best"):
             codec = o.choice("codec", "av1 av01 vp9 vp09 h264 avc h265 hevc")
             sort.append("vcodec:" + {"av01":"av1", "vp09":"vp9", "avc":"h264", "hevc":"h265"}.get(codec, codec))
         if o.get("fps") not in (None, "", "auto", "best"):
             sort.append("fps:" + o.number("fps", 1, 480))
         if o.get("dynamic_range"):
-            sort.append("hdr:" + o.choice("dynamic_range", "sdr hdr"))
+            sort.append("hdr:dv" if o.text("dynamic_range") == "hdr" else "hdr:sdr")
         if sort:
             a += ["-S", ",".join(sort)]
-        if o.get("container") not in (None, "", "auto", "best", "keep"):
-            container = o.choice("container", "mp4 mkv webm mov")
+        if container:
             a += ["--merge-output-format", container, "--remux-video", container]
         if o.get("write_subs") or o.get("embed_subs"):
             _subtitles(o, a, mode)
@@ -335,12 +395,16 @@ def _download(o, a):
     organize = o.choice("organize", "none channel site date playlist")
     prefix = {"none":"", "channel":"%(channel,uploader)s/", "site":"%(extractor_key)s/",
               "date":"%(upload_date)s/", "playlist":"%(playlist_title)s/"}[organize]
-    suffix = " [%(section_start)s-%(section_end)s]" if o.get("section") else ""
-    name = "%(title).150B [%(id)s]" + suffix + ".%(ext)s"
+    # The sanitizer may preserve a literal "." or ".." in metadata.
+    if prefix:
+        prefix = organize.title() + " - " + prefix
+    name = "%(title).150B [%(id)s].%(ext)s"
     if o.get("filename"):
         name = o.match("filename", r'(?:[\w .()\[\]-]|%\((?:title|id|channel|uploader|upload_date|playlist_index|playlist_title|ext)\)s)+')
         if name.startswith((".", "-")) or not name.endswith(".%(ext)s"):
             raise ValueError("Use a visible filename ending in .%(ext)s")
+    if o.get("section") or o.get("duration"):
+        name = name.removesuffix(".%(ext)s") + " [%(section_start)s-%(section_end)s].%(ext)s"
     a += ["--paths", dest, "--output", prefix + name]
     overwrite = o.choice("overwrite", "default skip replace")
     if overwrite != "default":

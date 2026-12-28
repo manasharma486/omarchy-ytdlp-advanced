@@ -35,7 +35,8 @@ def _connect(root):
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
     root.chmod(0o700)
     file = root / "jobs.db"
-    os.close(os.open(file, os.O_CREAT | os.O_RDWR, 0o600))
+    with open(os.open(file, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as handle:
+        os.fchmod(handle.fileno(), 0o600)
     db = sqlite3.connect(file, timeout=10)
     db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, pos INTEGER, data TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS settings (concurrency INTEGER)")
@@ -51,12 +52,12 @@ def _save(db, job):
 
 
 def _rows(db, active=False):
-    sql = "SELECT pos,data FROM jobs WHERE json_valid(data)"
+    sql = "SELECT id,pos,data FROM jobs WHERE json_valid(data)"
     if active:
         sql += " AND json_extract(data,'$.status') IN ('queued','running')"
-    for pos, raw in db.execute(sql + " ORDER BY pos"):
+    for key, pos, raw in db.execute(sql + " ORDER BY pos"):
         job = json.loads(raw)
-        if isinstance(job, dict) and "id" in job and "status" in job:
+        if isinstance(job, dict) and job.get("id") == key and "status" in job:
             yield pos, job
 
 
@@ -102,8 +103,9 @@ def _command(db, command, url=None, options=None, job_id=None, direction=None):
         return {"removed": _prune(db, 0)}
     rows = list(_rows(db))
     if command == "list":
-        return sorted((job for _, job in rows), key=lambda j: -j.get("finished", 0)
-                      if j["status"] in TERMINAL else float("-inf"))
+        pending = [j for _, j in rows if j["status"] not in TERMINAL]
+        history = [j for _, j in rows if j["status"] in TERMINAL]
+        return pending + sorted(history, key=lambda j: j.get("finished", 0), reverse=True)
     if command == "stats":
         statuses = [j["status"] for _, j in rows]
         return dict(total=len(rows), active=statuses.count("running"),
@@ -125,6 +127,11 @@ def _command(db, command, url=None, options=None, job_id=None, direction=None):
             db.executemany("UPDATE jobs SET pos=? WHERE id=?",
                            [(queue[k][0], job_id), (queue[i][0], queue[k][1])])
     else:
+        if job["status"] == "running":
+            # Stop promptly even if the worker crashed just before this request.
+            _signal(job, signal.SIGTERM)
+            job.pop("pid", None)
+            job.pop("start_ticks", None)
         if command == "retry":
             _reset(job)
         else:
@@ -147,7 +154,7 @@ def _identity(pid):
 
 def _signal(job, sig):
     pid = job.get("pid")
-    if pid and job.get("start_ticks") and _identity(pid) == job["start_ticks"]:
+    if type(pid) is int and pid > 1 and job.get("start_ticks") and _identity(pid) == job["start_ticks"]:
         try:
             os.killpg(pid, sig)
         except ProcessLookupError:
@@ -250,7 +257,9 @@ class Download:
             self._line(self.buffer.decode("utf-8", "replace").strip())
         if cancelled:
             return True
-        if code:
+        # yt-dlp uses exit 101 when --max-downloads deliberately stops a playlist.
+        reached_limit = code == 101 and job["options"].get("max_downloads") and job["path"]
+        if code and not reached_limit:
             raise ValueError(self.error or f"yt-dlp exited with status {code}")
         if job["options"].get("archive") and not job["path"] and not job["title"]:
             job["message"] = "Already downloaded"
@@ -285,7 +294,8 @@ def _worker(db, lock):
         while True:
             with db:
                 db.execute("BEGIN IMMEDIATE")
-                rows = dict((j["id"], j) for _, j in _rows(db, active=True))
+                rows = {j["id"]: j for _, j in _rows(db, active=True)}
+                limit = _concurrency(db)
                 flush = time.monotonic() - last_flush >= .5
                 if flush:
                     last_flush = time.monotonic()
@@ -321,7 +331,7 @@ def _worker(db, lock):
                         job["error"] = "Worker interrupted. Retry to continue."
                         job.pop("pid", None)
                         job.pop("start_ticks", None)
-                    elif job["status"] == "queued" and len(active) < _concurrency(db):
+                    elif job["status"] == "queued" and len(active) < limit:
                         # Keep the claim and Popen in one transaction with CLI transitions.
                         try:
                             active[key] = Download(job)

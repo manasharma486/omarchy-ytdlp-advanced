@@ -1,0 +1,457 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Layouts
+import QtQuick.Controls as Controls
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui as Ui
+
+Ui.Panel {
+  id: root
+  moduleName: "madn.ytdlp"
+  ipcTarget: moduleName
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+  readonly property string home: Quickshell.env("HOME")
+  readonly property color fg: Commons.Color.popups.text
+  property string defaultDest: home + "/Downloads"
+  readonly property var defaults: ({mode: "video", quality: "best", audio_format: "keep", dest: defaultDest})
+  property var options: defaults
+  property var jobs: []
+  property string failure: ""
+  property string page: "queue"
+  property int concurrency: 2
+  property int pageLimit: 20
+  property var formats: []
+  property string formatId: ""
+  property string inspectedTitle: ""
+  property var presets: ({})
+  property var stats: ({})
+  property bool confirmClear: false
+  readonly property var pending: jobs.filter(j => ["queued", "running", "paused"].includes(j.status))
+  readonly property var history: jobs.filter(j => ["completed", "failed", "cancelled"].includes(j.status))
+  readonly property var running: pending.filter(j => j.status === "running")
+  readonly property bool busy: pending.some(j => j.status !== "paused")
+  readonly property string barStatus: running.length === 1 && running[0].progress > 0 && running[0].phase === "downloading"
+    ? Commons.I18n.formatNumber(running[0].progress, 0) + "%" : Commons.I18n.formatNumber(pending.length)
+  readonly property string link: urlField.text.trim()
+  readonly property bool media: ["video", "video-only", "audio"].includes(options.mode)
+  readonly property var submission: formatId && media ? Object.assign({}, options, {format_id: formatId}) : options
+
+  function restore() {
+    const next = Object.assign({}, defaults, setting("downloadOptions", {
+      mode: setting("mode", "video"), quality: setting("quality", "best"),
+      audio_format: setting("audio_format", setting("audioFormat", "keep")), dest: setting("dest", "")
+    }))
+    if (!next.dest) next.dest = defaults.dest
+    options = next
+  }
+
+  function change(key, value) {
+    let next = Object.assign({}, options)
+    if (value === undefined) delete next[key]
+    else next[key] = value
+    if (["mode", "quality", "audio_language"].includes(key)) formatId = ""
+    if ((next.mode === "audio" && next.audio_format === "wav") || next.container === "webm")
+      delete next.embed_thumbnail
+    options = next
+    persist.restart()
+  }
+
+  function refresh() {
+    if (!listing.running) listing.run(["list"])
+    else reload.restart()
+  }
+
+  function invoke(args) {
+    failure = ""
+    actions.run(args)
+  }
+
+  function submit(inspect) {
+    if (!link || (inspect ? inspection.running : actions.running)) return
+    folder.commit()
+    failure = ""
+    if (inspect) inspection.run(["inspect", link, "--options", JSON.stringify(options)])
+    else invoke(["add", link, "--options", JSON.stringify(submission)])
+  }
+
+  function paste(guarded) {
+    clipboard.guarded = guarded
+    if (!clipboard.running) clipboard.running = true
+  }
+
+  function choosePreset(name) {
+    presetName.text = name
+    formatId = ""
+    options = Object.assign({}, defaults, presets[name] || {})
+    persist.restart()
+  }
+
+  onLinkChanged: { formats = []; formatId = ""; inspectedTitle = "" }
+  onSettingsChanged: if (!persist.running) restore()
+  onOpenedChanged: {
+    if (opened) {
+      refresh()
+      paste(true)
+      config.run(["settings"])
+      presetCommand.run(["presets"])
+      if (page === "automation") automation.refresh()
+      if (page === "history") statistics.run(["stats"])
+    } else {
+      confirmClear = false
+      folder.commit()
+    }
+  }
+  onPageChanged: {
+    confirmClear = false
+    scroll.contentY = 0
+    if (page === "automation") automation.refresh()
+    if (page === "history") statistics.run(["stats"])
+  }
+  Component.onCompleted: { restore(); refresh(); config.run(["default-dest"]) }
+
+  Timer {
+    id: persist
+    interval: 500
+    onTriggered: {
+      const entry = Object.assign({}, root.settings, {downloadOptions: root.options})
+      if (root.bar?.shell?.updateEntryInline) root.bar.shell.updateEntryInline(root.moduleName, entry)
+    }
+  }
+  Timer { id: reload; interval: 120; onTriggered: root.refresh() }
+  Timer {
+    interval: root.busy ? 1000 : root.opened ? 4000 : 20000
+    running: true
+    repeat: true
+    onTriggered: root.refresh()
+  }
+  JsonCommand {
+    id: listing
+    onSuccess: function(result) {
+      if (!Array.isArray(result)) return
+      const count = root.history.length
+      root.jobs = result
+      if (root.page === "history" && root.history.length !== count) statistics.run(["stats"])
+    }
+    onFailure: message => root.failure = message
+  }
+  JsonCommand {
+    id: config
+    onSuccess: function(result) {
+      if (request[0] === "settings") root.concurrency = result.concurrency
+      else {
+        const useDefault = !root.settings?.downloadOptions?.dest && !root.settings?.dest && root.options.dest === root.defaultDest
+        root.defaultDest = result.dest
+        if (useDefault) root.options = Object.assign({}, root.options, {dest: result.dest})
+      }
+    }
+    onFailure: message => root.failure = message
+  }
+  JsonCommand {
+    id: actions
+    onSuccess: function(result) {
+      if (request[0] === "add") {
+        if (root.link === request[1]) urlField.clear()
+        root.page = "queue"
+        scroll.contentY = 0
+      }
+      if (request[0] === "retry") root.page = "queue"
+      root.refresh()
+    }
+    onFailure: message => root.failure = message
+  }
+  JsonCommand {
+    id: inspection
+    onSuccess: function(result) {
+      if (root.link !== request[1]) return
+      root.inspectedTitle = result.title
+      root.formats = result.formats
+      root.formatId = ""
+    }
+    onFailure: message => root.failure = message
+  }
+  JsonCommand {
+    id: presetCommand
+    script: "extras.py"
+    onSuccess: function(result) {
+      root.presets = result
+      if (request[0] === "forget") presetName.clear()
+    }
+    onFailure: message => root.failure = message
+  }
+  JsonCommand {
+    id: statistics
+    script: "extras.py"
+    onSuccess: result => root.stats = result
+    onFailure: message => root.failure = message
+  }
+  Process {
+    id: clipboard
+    property bool guarded: true
+    command: ["wl-paste", "--no-newline", "--type", "text"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        const link = text.trim()
+        if (clipboard.guarded && root.link) return
+        if (link.length <= 8192 && /^https?:\/\/\S+$/i.test(link)) urlField.text = link
+        else if (!clipboard.guarded) root.failure = strings.t("noLink")
+      }
+    }
+  }
+
+  Ui.WidgetButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: "\uf019" + (root.pending.length && !root.bar?.vertical ? "  " + root.barStatus : "")
+    tooltipText: root.pending.length ? strings.t("tooltip").arg(root.running.length).arg(root.pending.length) : "yt-dlp"
+    onPressed: root.toggle()
+  }
+
+  component Picker: Ui.Dropdown {
+    id: picker
+    required property string current
+    Layout.fillWidth: true
+    Layout.minimumWidth: 0
+    Binding { target: picker; property: "value"; value: picker.current }
+  }
+
+  Ui.KeyboardPanel {
+    id: panel
+    anchorItem: button
+    owner: root
+    bar: root.bar
+    open: root.opened
+    focusTarget: urlField
+    contentWidth: panel.fittedContentWidth(Style.space(560))
+    contentHeight: panel.fittedContentHeight(Math.min(Style.space(710), body.implicitHeight + Style.space(2)))
+
+    Flickable {
+      id: scroll
+      anchors.fill: parent
+      contentHeight: body.implicitHeight
+      contentWidth: width
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      flickableDirection: Flickable.VerticalFlick
+      Keys.onEscapePressed: root.close()
+      Ui.WheelScroll { flickable: scroll }
+      Controls.ScrollBar.vertical: Controls.ScrollBar { policy: Controls.ScrollBar.AsNeeded }
+
+      ColumnLayout {
+        id: body
+        width: scroll.width - Style.space(8)
+        spacing: Style.space(10)
+
+        RowLayout {
+          Layout.fillWidth: true
+          Label { text: "yt-dlp"; font.pixelSize: Style.font.title; font.bold: true }
+          Label {
+            Layout.fillWidth: false
+            text: [root.options.engine || "system", root.options.speed || "auto", root.options.browser || ""].filter(Boolean).join("  ·  ")
+            opacity: 0.8
+          }
+          Action {
+            text: strings.t("folder")
+            onClicked: {
+              folder.commit()
+              if (root.options.dest.startsWith("/")) Quickshell.execDetached(["xdg-open", root.options.dest])
+              else root.failure = strings.t("absolute")
+            }
+          }
+        }
+        RowLayout {
+          Layout.fillWidth: true
+          Ui.TextField {
+            id: urlField
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            maximumLength: 8192
+            placeholderText: strings.t("link")
+            onAccepted: root.submit(false)
+          }
+          Action { text: strings.t("paste"); onClicked: root.paste(false) }
+          Action {
+            text: strings.t(inspection.running ? "inspecting" : "inspect")
+            enabled: !!root.link && !inspection.running
+            onClicked: root.submit(true)
+          }
+          Action {
+            text: strings.t("add")
+            enabled: !!root.link && !actions.running
+            active: enabled
+            onClicked: root.submit(false)
+          }
+        }
+        RowLayout {
+          Layout.fillWidth: true
+          uniformCellSizes: true
+          Picker {
+            label: strings.t("mode")
+            options: ["video", "video-only", "audio", "subtitles", "transcript", "thumbnail", "metadata"].map(k => ({value: k, label: strings.t(k)}))
+            current: root.options.mode
+            onChanged: value => root.change("mode", value)
+          }
+          Picker {
+            visible: root.media && root.options.mode !== "audio"
+            label: strings.t("quality")
+            current: root.options.quality
+            options: [{value: "best", label: strings.t("best")}].concat(["2160","1440","1080","720","480","360"].map(h => ({value:h, label:h+"p"})))
+            onChanged: value => root.change("quality", value)
+          }
+          Picker {
+            visible: root.options.mode === "audio"
+            label: strings.t("format")
+            current: root.options.audio_format
+            options: [{value: "keep", label: strings.t("keep")}, "mp3", "m4a", "opus", "flac", "wav"]
+            onChanged: value => root.change("audio_format", value)
+          }
+          Picker {
+            label: strings.t("preset")
+            current: presetName.text
+            options: [{value: "", label: strings.t("defaults")}].concat(Object.keys(root.presets).sort())
+            onChanged: value => root.choosePreset(value)
+          }
+        }
+        Label { visible: !!root.inspectedTitle; text: root.inspectedTitle; font.bold: true }
+        Picker {
+          visible: root.formats.length > 0
+          enabled: root.media
+          current: root.formatId
+          options: [{value: "", label: strings.t("automatic")}].concat(root.formats.map(f => ({
+            value: f.format_id,
+            label: [f.format_id, f.ext, f.resolution, f.note, f.video_only ? strings.t("video-only") : "",
+              f.size ? Commons.I18n.formatNumber(f.size / 1048576, 1) + " MiB" : ""].filter(Boolean).join("  ·  ")
+          })))
+          onChanged: function(value) {
+            if (value && root.options.audio_language) root.change("audio_language", undefined)
+            root.formatId = value
+          }
+        }
+        FolderField {
+          id: folder
+          Layout.fillWidth: true
+          home: root.home
+          placeholder: strings.t("destination")
+          value: root.options.dest
+          foreground: root.fg
+          onCommitted: path => root.change("dest", path || root.defaults.dest)
+          onEscaped: root.close()
+        }
+        RowLayout {
+          visible: !!root.failure
+          Layout.fillWidth: true
+          Label { text: root.failure; wrapMode: Text.Wrap; maximumLineCount: 5 }
+          Action { text: "×"; tooltipText: strings.t("dismiss"); onClicked: root.failure = "" }
+        }
+        Ui.PanelSeparator { Layout.fillWidth: true; foreground: root.fg }
+        RowLayout {
+          Layout.fillWidth: true
+          uniformCellSizes: true
+          Repeater {
+            model: ["queue", "history", "advanced", "automation"]
+            delegate: Action {
+              required property string modelData
+              Layout.fillWidth: true
+              selected: root.page === modelData
+              text: strings.t(modelData) + (modelData === "queue" && root.pending.length ? "  " + root.pending.length : "")
+              onClicked: root.page = modelData
+            }
+          }
+        }
+
+        RowLayout {
+          visible: root.page === "queue"
+          Layout.fillWidth: true
+          Label {
+            text: root.pending.length ? strings.t("active").arg(root.running.length).arg(root.concurrency) : strings.t("empty")
+            opacity: 0.8
+          }
+          Label { Layout.fillWidth: false; text: strings.t("parallel") }
+          Picker {
+            Layout.fillWidth: false
+            Layout.preferredWidth: Style.space(74)
+            current: String(root.concurrency)
+            options: ["1","2","3","4","5","6","7","8"]
+            onChanged: value => config.run(["settings", "--options", JSON.stringify({concurrency: Number(value)})])
+          }
+        }
+        RowLayout {
+          visible: root.page === "history"
+          Layout.fillWidth: true
+          Label {
+            text: strings.t("stats").arg(root.stats.counts?.completed || 0).arg(root.stats.counts?.failed || 0)
+                .arg(Commons.I18n.formatNumber((root.stats.output_bytes || 0) / 1048576, 1))
+            wrapMode: Text.Wrap
+          }
+          Action {
+            visible: root.history.length > 0
+            text: strings.t(root.confirmClear ? "confirm" : "clear")
+            onClicked: {
+              if (root.confirmClear) root.invoke(["clear"])
+              root.confirmClear = !root.confirmClear
+            }
+          }
+        }
+        Repeater {
+          id: rows
+          readonly property var items: root.page === "history" ? root.history : root.page === "queue" ? root.pending : []
+          model: Math.min(rows.items.length, root.pageLimit)
+          delegate: JobRow {
+            required property int index
+            Layout.fillWidth: true
+            job: rows.items[index] || ({status: "queued"})
+            catalog: strings
+            onAction: args => root.invoke(args)
+          }
+        }
+        Action {
+          visible: rows.items.length > root.pageLimit
+          text: strings.t("more")
+          onClicked: root.pageLimit += 20
+        }
+        RowLayout {
+          visible: root.page === "advanced"
+          Layout.fillWidth: true
+          Ui.TextField { id: presetName; Layout.fillWidth: true; maximumLength: 64; placeholderText: strings.t("presetName") }
+          Action {
+            enabled: !!presetName.text.trim()
+            text: strings.t("save")
+            onClicked: {
+              folder.commit()
+              presetCommand.run(["save", presetName.text.trim(), "--options", JSON.stringify(root.options)])
+            }
+          }
+          Action {
+            visible: Object.keys(root.presets).includes(presetName.text)
+            text: strings.t("forget")
+            onClicked: presetCommand.run(["forget", presetName.text])
+          }
+          Action { text: strings.t("reset"); onClicked: root.choosePreset("") }
+        }
+        Advanced {
+          Layout.fillWidth: true
+          visible: root.page === "advanced"
+          options: root.options
+          foreground: root.fg
+          onChanged: (key, value) => root.change(key, value)
+        }
+        Automation {
+          id: automation
+          Layout.fillWidth: true
+          visible: root.page === "automation"
+          link: root.link
+          options: root.submission
+          onFailure: message => root.failure = message
+          onSubmitted: root.refresh()
+        }
+      }
+    }
+  }
+}

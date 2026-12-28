@@ -1,6 +1,69 @@
 # Omarchy yt-dlp Advanced
 
-A native Omarchy bar plugin for media downloads, subtitles and scheduled jobs.
-Development is in progress. Use tagged builds for installation.
+[![Verify](https://github.com/manasharma486/omarchy-ytdlp-advanced/actions/workflows/ci.yml/badge.svg)](https://github.com/manasharma486/omarchy-ytdlp-advanced/actions/workflows/ci.yml)
+
+Add media, subtitles or text transcripts to a persistent download queue from the Omarchy bar. The widget uses the shell theme and a Python worker that keeps running when the panel closes.
+
+## Install
+
+Use Omarchy with Quickshell plugins, Python 3.11+, current yt-dlp, FFmpeg and wl-clipboard. Deno or Node helps with YouTube extraction. Install aria2 for optional multi-connection transfers. The plugin uses no third-party Python packages.
+
+~~~sh
+omarchy plugin add https://github.com/manasharma486/omarchy-ytdlp-advanced.git --enable
+~~~
+
+Alternatively, download the tarball and matching checksum from the [releases](https://github.com/manasharma486/omarchy-ytdlp-advanced/releases). In a clean directory containing those two files, verify the archive and install into an unused plugin folder.
+
+~~~sh
+sha256sum -c madn.ytdlp-v*.tar.gz.sha256 &&
+tar -xzf madn.ytdlp-v*.tar.gz &&
+omarchy plugin validate ./madn.ytdlp &&
+mkdir -p ~/.config/omarchy/plugins &&
+test ! -e ~/.config/omarchy/plugins/madn.ytdlp &&
+cp -r madn.ytdlp ~/.config/omarchy/plugins/ &&
+omarchy bar put madn.ytdlp --section right
+~~~
+
+The original widget has a separate ID, settings and queue. To hide this widget, run `omarchy plugin disable madn.ytdlp`. Remove any enabled scheduler first with `python3 extras.py timer remove` from the plugin directory.
+
+## First download
+
+1. Copy a link you have permission to download. Open the download icon in the bar. The panel fills an empty link field from the clipboard.
+2. Choose video, video only, audio, subtitles, transcript, thumbnail or metadata. Inspect a link to pick a specific format. For subtitles, choose languages and source under Advanced.
+3. Select a destination and add the job. Pause keeps partial data where supported. Resume requeues the job. History shows the last 200 terminal jobs. Clearing history leaves media on disk.
+
+Start with Auto. Try Fast for segmented streams or Recovery on an unreliable connection. Turbo depends on the server and aria2. Higher concurrency can slow downloads or trigger rate limits. Reported speeds are estimates. Available formats, live streams and captions depend on the source.
+
+## Guides
+
+- [Download options](DOWNLOAD.md) covers media formats, signed-in sessions, acceleration and file organization.
+- [Engine management](ENGINE.md) covers system, stable, nightly, master, pinned and custom builds. Automatic updates are off by default.
+- [Automation](EXTRAS.md) covers presets, scheduled jobs, recordings and subscription checks. The user timer is opt-in.
+
+## Subtitle tools
+
+From the installed plugin folder, use these commands with your own WebVTT or SubRip file. Preview and search print text to the terminal. Output files are created exclusively. Keep repeated speech with `--keep-repeats`.
+
+~~~sh
+python3 captions.py lesson.en.vtt --timestamps --search "example"
+python3 captions.py lesson.en.vtt -o lesson.txt
+python3 captions.py lesson.en.srt --srt --offset 350 --keep-repeats -o delayed.srt
+~~~
+
+## Privacy and limits
+
+Anonymous downloads are the default. Browser authentication gives the selected engine access to browser sessions. Use only trusted engines and sites. Signed-in accounts may be rate limited. This plugin does not provide memberships, decrypt DRM, or guarantee access. Jobs and automation settings can contain complete URLs, filenames and profile names. Local state is under `$XDG_STATE_HOME/madn.ytdlp` or `~/.local/state/madn.ytdlp`. Widget choices are saved by Omarchy. Keep secrets out of presets, headers and shared logs.
+
+## Development
+
+~~~sh
+python3 -m unittest discover -s tests -v
+python3 tools/smoke.py
+omarchy plugin validate .
+omarchy agent look plugin .
+python3 tools/package.py
+~~~
+
+The smoke test runs real yt-dlp and FFmpeg on local generated media. Packaging reads committed files. CI tests two Python versions and checks the archive before publishing matching version tags.
 
 Based on [Alexander Zeitler’s Omarchy yt-dlp plugin](https://github.com/AlexZeitler/omarchy-yt-dlp-plugin). MIT licensed.
