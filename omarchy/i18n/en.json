@@ -151,5 +151,7 @@
   "advanced.savePath": "Use path",
   "advanced.rollback": "Roll back",
   "advanced.update": "Update",
-  "advanced.install": "Install"
+  "advanced.install": "Install",
+  "aggregate": "Total  %1 MiB/s",
+  "searchHistory": "Search title, link, path or status"
 }

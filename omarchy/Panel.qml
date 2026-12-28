@@ -26,6 +26,12 @@ Ui.Panel {
   property string page: "queue"
   property int concurrency: 2
   property int pageLimit: 20
+  property var samples: []
+  readonly property real rate: running.reduce((sum, job) => sum + Math.max(0, Number(job.speed_bps) || 0), 0)
+  readonly property var matches: {
+    const term = search.text.trim().toLowerCase()
+    return term ? history.filter(j => [j.title, j.path, j.status, j.url].join(" ").toLowerCase().includes(term)) : history
+  }
   property var formats: []
   property string formatId: ""
   property string inspectedTitle: ""
@@ -136,6 +142,7 @@ Ui.Panel {
       if (!Array.isArray(result)) return
       const count = root.history.length
       root.jobs = result
+      root.samples = root.running.length ? root.samples.slice(-39).concat([root.rate]) : []
       if (root.page === "history" && root.history.length !== count) statistics.run(["stats"])
     }
     onFailure: message => root.failure = message
@@ -399,9 +406,43 @@ Ui.Panel {
             }
           }
         }
+        RowLayout {
+          visible: root.page === "queue" && root.running.length > 0
+          Layout.fillWidth: true
+          Label {
+            Layout.fillWidth: false
+            text: strings.t("aggregate").arg(Commons.I18n.formatNumber(root.rate / 1048576, 2))
+          }
+          RowLayout {
+            Layout.fillWidth: true
+            Layout.preferredHeight: Style.space(20)
+            spacing: Style.space(1)
+            readonly property real peak: Math.max(1, ...root.samples)
+            id: chart
+            Repeater {
+              model: 40
+              delegate: Rectangle {
+                required property int index
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignBottom
+                Layout.preferredHeight: Math.max(1, Style.space(19) * (root.samples[index + root.samples.length - 40] || 0) / chart.peak)
+                color: root.fg
+                opacity: index < 40 - root.samples.length ? 0.15 : 0.8
+              }
+            }
+          }
+        }
+        Ui.TextField {
+          id: search
+          visible: root.page === "history" && root.history.length > 0
+          Layout.fillWidth: true
+          placeholderText: strings.t("searchHistory")
+          maximumLength: 256
+          onTextChanged: root.pageLimit = 20
+        }
         Repeater {
           id: rows
-          readonly property var items: root.page === "history" ? root.history : root.page === "queue" ? root.pending : []
+          readonly property var items: root.page === "history" ? root.matches : root.page === "queue" ? root.pending : []
           model: Math.min(rows.items.length, root.pageLimit)
           delegate: JobRow {
             required property int index

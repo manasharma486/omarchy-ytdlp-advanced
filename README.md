@@ -35,6 +35,7 @@ The original widget has a separate ID, settings and queue. To hide this widget, 
 Start with Auto. Try Fast for segmented streams or Recovery on an unreliable connection. Turbo depends on the server and aria2. Higher concurrency can slow downloads or trigger rate limits. Reported speeds are estimates. Available formats, live streams and captions depend on the source.
 
 ## Guides
+- [Bulk imports and monitoring](BATCH.md) covers text files, duplicate checks, history search and speed reporting.
 
 - [Download options](DOWNLOAD.md) covers media formats, signed-in sessions, acceleration and file organization.
 - [Engine management](ENGINE.md) covers system, stable, nightly, master, pinned and custom builds. Automatic updates are off by default.

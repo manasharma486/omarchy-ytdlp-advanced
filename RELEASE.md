@@ -1,5 +1,3 @@
-## v1.0.0 · Media and subtitles
+## v1.5.0 · Queue management
 
-The first native Omarchy widget includes video, audio, subtitle-only and transcript-only downloads, authenticated sessions, quality selection, transfer profiles and a managed yt-dlp engine picker. The SQLite queue and scheduling backend are shared with subsequent versions.
-
-Install the plugin archive after checking its SHA-256 file. See README.md for installation and usage. Website support, available quality and partial download recovery depend on the source. Authentication and background updates are opt-in.
+Search retained jobs directly in History. Watch aggregate speed estimates as downloads run. The new batch.py utility imports up to 500 URLs, checks available disk space and skips exact duplicates by default. Use --dry-run to preview a batch. See BATCH.md for commands and limitations.
