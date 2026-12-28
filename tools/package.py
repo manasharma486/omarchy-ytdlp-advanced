@@ -20,18 +20,23 @@ def main():
         sys.exit("Manifest version must match tag")
     names = git("ls-tree", "-r", "--name-only", "HEAD").decode().splitlines()
     required = {"manifest.json", "omarchy/Panel.qml", "omarchy/i18n/en.json", "LICENSE",
-                "main.py", "jobs.py", "extras.py", "engine.py", "download.py", "captions.py"}
+                "main.py", "jobs.py", "extras.py", "engine.py", "download.py", "captions.py", "preview.png", "README.md"}
     if not required.issubset(names):
         sys.exit("Incomplete source tree")
+    readme = git("show", "HEAD:README.md").decode()
+    images = set(re.findall(r"!\[[^\]]*\]\((docs/screenshots/[^)]+|preview.png)\)", readme))
+    if images - set(names) or not all(re.fullmatch(r"(?:docs/screenshots/[A-Za-z0-9_-]+|preview)\.png", n)
+                                      for n in images):
+        sys.exit("Invalid or missing README screenshot")
     dist = Path("dist")
     dist.mkdir(exist_ok=True)
     archive = dist / f"madn.ytdlp-{tag}.tar.gz"
     with archive.open("wb") as raw, gzip.GzipFile(fileobj=raw, filename="", mode="wb", mtime=0) as out:
         with tarfile.open(fileobj=out, mode="w|") as tar:
             for name in names:
-                if "/" in name and not name.startswith(("omarchy/", "browser/")):
+                if name not in images and "/" in name and not name.startswith(("omarchy/", "browser/")):
                     continue
-                if name != "LICENSE" and not name.endswith((".py", ".qml", ".md", ".json", ".html", ".js")):
+                if name not in images and name != "LICENSE" and not name.endswith((".py", ".qml", ".md", ".json", ".html", ".js")):
                     continue
                 data = git("show", "HEAD:" + name)
                 item = tarfile.TarInfo("madn.ytdlp/" + name)
