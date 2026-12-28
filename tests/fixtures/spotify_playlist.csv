@@ -1,0 +1,6 @@
+﻿Track URI,Track Name,Album Name,Artist Name(s),Track Duration (ms),Explicit,ISRC
+spotify:track:Zx00000000000000000001,Paper Lanterns,Low Tide,The Quiet Harbors,201000,true,QZAAA2600001
+spotify:track:Zx00000000000000000002,"Glass Orchard, Part Two",Orchard,Mina Vale;Otto Reyes,187500,false,QZAAA2600002
+spotify:local:Me::Home+Demo:12,Home Demo,,Me,12000,false,
+spotify:track:Zx00000000000000000004,,Nameless,Nobody,1000,false,
+spotify:track:Zx00000000000000000001,Paper Lanterns,Low Tide,The Quiet Harbors,201000,true,QZAAA2600001

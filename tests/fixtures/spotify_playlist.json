@@ -1,0 +1,51 @@
+{
+ "name": "Evening Set",
+ "tracks": [
+  {
+   "title": "Paper Lanterns",
+   "artists": [
+    "The Quiet Harbors"
+   ],
+   "duration_ms": 201000,
+   "spotify_id": "Zx00000000000000000001",
+   "album": "Low Tide",
+   "isrc": "QZAAA2600001",
+   "explicit": true
+  },
+  {
+   "track": {
+    "name": "Glass Orchard",
+    "artists": [
+     {
+      "name": "Mina Vale"
+     },
+     {
+      "name": "Otto Reyes"
+     }
+    ],
+    "duration_ms": 187500,
+    "id": "Zx00000000000000000002",
+    "type": "track",
+    "album": {
+     "name": "Orchard"
+    }
+   }
+  },
+  {
+   "name": "Seven Kites",
+   "artist": "Loomwork",
+   "duration": "4:00",
+   "uri": "spotify:track:Zx00000000000000000003"
+  },
+  {
+   "title": "  "
+  },
+  null,
+  {
+   "track": {
+    "name": "Harbor Talk Episode 4",
+    "type": "episode"
+   }
+  }
+ ]
+}

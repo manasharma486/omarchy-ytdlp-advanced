@@ -1,0 +1,48 @@
+{
+ "total": 6,
+ "next": "https://evil.example/v1/next?offset=3",
+ "items": [
+  {
+   "track": {
+    "name": "Paper Lanterns",
+    "artists": [
+     {
+      "name": "The Quiet Harbors"
+     }
+    ],
+    "duration_ms": 201000,
+    "id": "Zx00000000000000000001",
+    "album": {
+     "name": "Low Tide",
+     "images": [
+      {
+       "url": "https://i.scdn.co/image/x"
+      }
+     ]
+    },
+    "external_ids": {
+     "isrc": "QZAAA2600001"
+    },
+    "explicit": true
+   }
+  },
+  {
+   "track": null
+  },
+  {
+   "track": {
+    "name": "Glass Orchard",
+    "artists": [
+     {
+      "name": "Mina Vale"
+     },
+     {
+      "name": "Otto Reyes"
+     }
+    ],
+    "duration_ms": 187500,
+    "id": "Zx00000000000000000002"
+   }
+  }
+ ]
+}

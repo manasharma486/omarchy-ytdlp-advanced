@@ -1,0 +1,37 @@
+{
+ "total": 6,
+ "next": null,
+ "items": [
+  {
+   "track": {
+    "name": "Harbor Talk Episode 4",
+    "duration_ms": 1800000,
+    "id": "Zx00000000000000000090"
+   }
+  },
+  {
+   "track": {
+    "name": "Paper Lanterns",
+    "artists": [
+     {
+      "name": "The Quiet Harbors"
+     }
+    ],
+    "duration_ms": 201000,
+    "id": "Zx00000000000000000001"
+   }
+  },
+  {
+   "track": {
+    "name": "Seven Kites",
+    "artists": [
+     {
+      "name": "Loomwork"
+     }
+    ],
+    "duration_ms": 240000,
+    "id": "Zx00000000000000000003"
+   }
+  }
+ ]
+}
