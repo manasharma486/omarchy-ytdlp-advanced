@@ -11,6 +11,10 @@ ColumnLayout {
   required property var catalog
   signal failure(string message)
   property string sourcePath: ""
+  readonly property bool choosing: chooser.visible
+  property string pendingOpen: ""
+  property string requestedSource: ""
+  property int copyNumber: 1
   property string mode: "editor"
   property var rows: []
   property int index: 0
@@ -43,7 +47,9 @@ ColumnLayout {
   function fileName() {
     const base = input.text.trim().replace(/\.[^/.]+$/, "")
     if (!base) return ""
-    return base + (editing ? ".edited" : speech ? ".speech" : normalization ? ".normalized" : ".captioned") + "." + format.value
+    const suffix = mode === "editor" ? ".edited" : mode === "speech" ? ".speech"
+      : mode === "normalize" ? ".normalized" : ".captioned"
+    return base + suffix + (copyNumber > 1 ? "." + copyNumber : "") + "." + format.value
   }
   function clock(ms) {
     const n = Math.max(0, ms)
@@ -101,11 +107,12 @@ ColumnLayout {
   function run(load) {
     if (worker.running) return
     if (load && dirty && !discarding) { discarding = true; return }
-    if (editing && !load && !commit()) return
+    if (mode === "editor" && !load && !commit()) return
     saved = ""
     problem = ""
     discarding = false
     const request = {mode: load ? "load" : editing ? "save" : mode, source: input.text.trim()}
+    requestedSource = request.source
     if (!load) request.output = output.text.trim() || fileName()
     if (editing && !load) Object.assign(request, {rows, offset, clean, timestamps})
     if (speech) Object.assign(request, {model: modelFile.text, language: language.text.trim(), translate})
@@ -115,15 +122,34 @@ ColumnLayout {
     payload = JSON.stringify(request) + "\n"
     worker.running = true
   }
+  function openFile(path, confirmed) {
+    if (!path) return
+    if (worker.running) { fail(t("Wait")); return }
+    if (dirty && !confirmed) { pendingOpen = path; return }
+    pendingOpen = ""
+    const isCaption = /\.(srt|vtt)$/i.test(path)
+    if (dirty && confirmed) {
+      rows = []
+      dirty = false
+      loaded = ""
+    }
+    mode = isCaption ? "editor" : /\.(mp3|m4a|opus|wav|aac|flac|ogg|oga|aif|aiff|alac)$/i.test(path)
+      ? "normalize" : "speech"
+    sourcePath = path
+    input.text = path
+    output.clear()
+    if (isCaption) run(true)
+  }
   onModeChanged: {
-    format.value = normalization ? "opus" : mode === "embed" ? "mkv" : "srt"
+    format.value = mode === "normalize" ? "opus" : mode === "embed" ? "mkv" : "srt"
     output.clear()
     problem = ""
     saved = ""
     discarding = false
-    input.text = editing ? loaded : sourcePath
+    if (mode === "editor" && loaded) input.text = loaded
+    else if (mode !== "editor" && !input.text) input.text = sourcePath
   }
-  onSourcePathChanged: if (!dirty) input.text = sourcePath
+  onSourcePathChanged: if (!dirty && !worker.running) input.text = sourcePath
   Process {
     id: worker
     command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("../studio.py")).replace(/^file:\/\//, ""))]
@@ -140,13 +166,16 @@ ColumnLayout {
         try { data = JSON.parse(text) } catch (e) { root.fail(root.t("Invalid")); return }
         if (data.error) { root.fail(data.error); return }
         if (Array.isArray(data.rows) && data.rows.length) {
+          if (root.requestedSource !== input.text.trim()) return
           root.rows = data.rows
-          root.loaded = input.text
+          root.loaded = root.requestedSource
           root.dirty = false
           search.clear()
           root.show(0)
         } else if (data.path) {
           root.saved = data.path
+          root.copyNumber++
+          output.clear()
           if (root.editing && format.value !== "txt") root.dirty = false
         } else root.fail(root.t("Invalid"))
       }
@@ -178,9 +207,17 @@ ColumnLayout {
     }
   }
 
+  RowLayout {
+    visible: !!root.pendingOpen
+    Layout.fillWidth: true
+    Label { text: root.pendingOpen; elide: Text.ElideMiddle }
+    Action { text: root.t("Dirty"); onClicked: root.openFile(root.pendingOpen, true) }
+    Action { text: root.catalog.t("cancel"); onClicked: root.pendingOpen = "" }
+  }
+
   ColumnLayout {
     Layout.fillWidth: true
-    enabled: !worker.running
+    enabled: !worker.running && !root.pendingOpen
     spacing: Style.space(7)
     RowLayout {
       Layout.fillWidth: true
@@ -208,7 +245,7 @@ ColumnLayout {
     FileRow {
       id: input
       hint: root.t(root.editing ? "Sub" : "Local")
-      onTextChanged: { output.clear(); root.saved = ""; root.discarding = false }
+      onTextChanged: { output.clear(); root.copyNumber = 1; root.saved = ""; root.discarding = false }
     }
     FileRow { id: subtitle; visible: root.mode === "embed"; hint: root.t("Sub") }
     FileRow { id: modelFile; visible: root.speech; hint: root.t("Model") }
@@ -333,7 +370,7 @@ ColumnLayout {
       }
       Action {
         active: enabled
-        enabled: !!input.text.trim() && (!root.editing || root.loaded === input.text) &&
+        enabled: !!input.text.trim() && (!root.editing || root.loaded === input.text.trim()) &&
           (!root.speech || !!modelFile.text.trim()) && (root.mode !== "embed" || !!subtitle.text.trim())
         text: root.t(root.editing ? "Save" : root.speech ? "Transcribe" : root.normalization ? "Audio" : "Mux")
         onClicked: root.run(false)

@@ -120,6 +120,8 @@ ColumnLayout {
       clip: true
       Controls.TextArea {
         id: links
+        KeyNavigation.tab: minimum
+        KeyNavigation.priority: KeyNavigation.BeforeItem
         textFormat: TextEdit.PlainText
         wrapMode: TextEdit.WrapAnywhere
         selectByMouse: true

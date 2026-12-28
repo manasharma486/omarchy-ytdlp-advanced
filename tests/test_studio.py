@@ -1,4 +1,6 @@
 import json
+import os
+import time
 from pathlib import Path
 import shutil
 import subprocess
@@ -80,6 +82,42 @@ class Studio(unittest.TestCase):
             studio.run(request)
             self.assertEqual(transcribe.call_args.args[-2:], ("hi", True))
             self.assertEqual(target.read_text(), "subtitles")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process groups")
+    def test_cancel_stops_child(self):
+        fake = self.home / "ffmpeg"
+        fake.write_text(f"#!{sys.executable}\n" + """
+import os
+from pathlib import Path
+import sys
+import time
+Path(sys.argv[-1]).write_bytes(b"partial")
+Path("helper").write_text(str(os.getpid()))
+time.sleep(15)
+""")
+        fake.chmod(0o700)
+        target = self.home / "audio.wav"
+        options = dict(source=str(self.source), output=str(target), mode="normalize")
+        env = {**os.environ, "PATH": str(self.home)}
+        with subprocess.Popen([sys.executable, studio.__file__], env=env, cwd=self.home,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+            try:
+                process.stdin.write(json.dumps(options) + "\n")
+                process.stdin.flush()
+                deadline = time.monotonic() + 5
+                marker = self.home / "helper"
+                while (not marker.exists() or not marker.stat().st_size) and time.monotonic() < deadline:
+                    time.sleep(.02)
+                child = int(marker.read_text())
+                process.terminate()
+                out, _ = process.communicate(timeout=5)
+                self.assertEqual(json.loads(out)["error"], "Cancelled")
+                self.assertFalse(Path(f"/proc/{child}").exists())
+                self.assertFalse(any(f.is_dir() for f in self.home.iterdir()))
+                self.assertFalse(target.exists())
+            finally:
+                if process.poll() is None:
+                    process.kill()
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "Needs FFmpeg")
     def test_local_media(self):

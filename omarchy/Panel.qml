@@ -260,6 +260,7 @@ Ui.Panel {
     owner: root
     bar: root.bar
     open: root.opened
+    yielding: studio.choosing
     focusTarget: root.showDownload ? urlField : scroll
     contentWidth: panel.fittedContentWidth(Style.space(580))
     contentHeight: panel.fittedContentHeight(Math.min(Style.space(710), header.implicitHeight + body.implicitHeight + Style.space(12)))
@@ -492,7 +493,7 @@ Ui.Panel {
             catalog: strings
             onAction: args => root.invoke(args)
             onStudioRequested: function(path) {
-              if ("sourcePath" in studio) studio.sourcePath = path
+              studio.openFile(path)
               root.page = "studio"
             }
           }

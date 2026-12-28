@@ -1,9 +1,5 @@
-## v3.5.0 · Desktop controls and Studio
+## v3.5.1 · Studio fixes
 
-- Use Studio for local subtitle editing, timestamp shifts, cue search and preview. Export a copy as SRT, VTT or TXT.
-- Run offline speech recognition, English translation, subtitle embedding and audio normalization without typing a command. Speech requires whisper-cli and your own model.
-- Preview a list of links under Tools, check free space, skip duplicates and confirm custom network settings before queuing.
-- Inspect dependencies, check engine updates and set automatic updates per managed channel. Enable the scheduler separately in Automation.
-- Advanced now includes proxy and request controls, filters, HTTP tuning, filename templates and playlist pacing.
+The Studio selector now uses the correct output format when changing modes. Opening a completed job picks a suitable tool and respects unsaved captions. The panel yields focus while the file picker is visible. Keyboard users can tab out of the multiline batch field.
 
-Use only media you can download with permission. Jobs and scheduled rules retain URLs and request options locally. Existing subtitle and media outputs are protected. The browser companion remains optional.
+Use this patch in place of v3.5.0. All v3.5 features remain available, including the subtitle editor, offline speech tools, batch preview and advanced request options.
