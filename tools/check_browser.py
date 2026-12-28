@@ -24,6 +24,7 @@ def request(url, body=None):
 
 def check(root):
     shutil.copytree(ROOT / "browser", root / "browser")
+    (root / "browser/manifest.json").unlink(missing_ok=True)
     (root / "main.py").write_text("import sys,pathlib\npathlib.Path.home().joinpath('called').write_text(sys.argv[2])\n")
     env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / ".config"),
                XDG_CACHE_HOME=str(root / ".cache"), XDG_DATA_HOME=str(root / ".local/share"))

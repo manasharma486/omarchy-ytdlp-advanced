@@ -1,5 +1,27 @@
 # Omarchy yt-dlp Advanced
 
+**Includes a [Chrome and Chromium extension](#browser-companion) · Send to Omarchy Downloads**
+
+Send the current page, a link or selected tabs straight to your desktop queue.
+
+**Default extension folder**
+
+```text
+~/.config/omarchy/plugins/madn.ytdlp/browser
+```
+
+After [installing the plugin](#install), run **one** command for your browser. This prepares the extension folder and registers its connection to the desktop queue.
+
+| Browser | Run in a terminal |
+| --- | --- |
+| Chromium | `python3 ~/.config/omarchy/plugins/madn.ytdlp/browser/host.py install chromium` |
+| Google Chrome | `python3 ~/.config/omarchy/plugins/madn.ytdlp/browser/host.py install chrome` |
+| Brave | `python3 ~/.config/omarchy/plugins/madn.ytdlp/browser/host.py install brave` |
+
+Open `chrome://extensions`, turn on **Developer mode** and choose **Load unpacked**. Press **Ctrl + L**, paste the folder path above and press **Enter**. Select the **browser** folder. If the picker needs an absolute path, run `realpath ~/.config/omarchy/plugins/madn.ytdlp/browser` and paste its output.
+
+[Setup screenshots and troubleshooting](#browser-companion) · [Install the desktop plugin](#install)
+
 [![Verify](https://github.com/manasharma486/omarchy-ytdlp-advanced/actions/workflows/ci.yml/badge.svg)](https://github.com/manasharma486/omarchy-ytdlp-advanced/actions/workflows/ci.yml) · [Latest release](https://github.com/manasharma486/omarchy-ytdlp-advanced/releases/latest) · [MIT license](LICENSE)
 
 Download a playlist in order, save subtitles without video, or schedule a live recording from the Omarchy bar. The queue keeps working when you close the panel. Studio also edits local captions, transcribes speech and normalizes audio.
@@ -693,8 +715,8 @@ The optional **Send to Omarchy Downloads** extension lets you send a page, selec
 
 ### Connect Chromium to the desktop queue
 
-1. From your permanent plugin folder, run `python3 browser/host.py install chromium`. For standard Linux Chrome or Brave paths, replace `chromium` with `chrome` or `brave`. Save the printed manifest path for removal later.
-2. Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select the plugin's `browser` folder. Pin the extension if you want a toolbar shortcut.
+1. Run the [setup command for your browser](#omarchy-yt-dlp-advanced). It prepares `browser/manifest.json` and prints the separate native host registration path. Keep that printed path for removal.
+2. Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select `~/.config/omarchy/plugins/madn.ytdlp/browser`. If you installed elsewhere, select the `browser` folder inside your permanent plugin directory. Pin the extension if you want a toolbar shortcut.
 3. Visit a supported HTTP or HTTPS page, then click **Send to Omarchy**. Check the page title and choose a mode.
 
 | Current page | Download menu |

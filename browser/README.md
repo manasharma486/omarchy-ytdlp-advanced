@@ -1,8 +1,14 @@
-# Browser companion
+# Chrome and Chromium extension
+
+**Default Load unpacked folder**
+
+```text
+~/.config/omarchy/plugins/madn.ytdlp/browser
+```
 
 This optional Chromium Manifest V3 companion sends HTTP(S) URLs to the queue using local native messaging. It does not read cookies, inject scripts into websites or run a network listener. Sending a signed URL still places that link in local history.
 
-1. Keep the installed plugin in a permanent folder. In that folder, run `python3 browser/host.py install chromium`. Use `brave` or `chrome` for the corresponding standard Linux profile.
+1. Run `python3 ~/.config/omarchy/plugins/madn.ytdlp/browser/host.py install chromium` before loading the extension. This prepares the extension manifest and registers the native host. Adjust the path for a custom installation. Use `brave` or `chrome` for the corresponding standard Linux profile.
 2. Open the browser's extensions page, enable Developer mode, and choose **Load unpacked**. Select the plugin's **browser** subfolder.
 3. Open a page and choose **Send to Omarchy**. Pick a mode and queue the current tab. To queue up to 30 highlighted tabs, grant the optional tabs permission. A right click on a link, page or media item queues the URL in video mode. The menu uses the page URL for blob streams.
 

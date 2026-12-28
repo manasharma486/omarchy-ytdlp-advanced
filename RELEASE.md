@@ -1,5 +1,5 @@
-## v4.1.1 · Illustrated guide
+## v4.1.2 · Browser extension setup
 
-The README now walks through every panel tab, the Chromium companion and terminal workflows. Find a task in the opening table or expand a gallery beside the instructions. Screenshots use isolated example data and cover all six interface languages. The release archive includes the images for offline reading.
+The README opens with the default extension folder and setup commands for Chromium, Chrome and Brave. Run the command for your browser before choosing **Load unpacked**.
 
-The four playlist presets from v4.1.0 are unchanged. Private Songs and Private Videos select Chromium on the computer running the plugin. The package contains no browser sessions or cookies.
+The installer prepares the Chromium manifest from a bundled template so the marketplace sees a single Omarchy plugin. The extension ID, browser permissions and default folder are unchanged. When replacing an existing installation, repeat the setup command before reloading the extension.

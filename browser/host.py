@@ -15,12 +15,23 @@ BROWSERS = {"chromium": "chromium", "chrome": "google-chrome", "brave": "BraveSo
 
 
 def origin():
-    key = json.loads((HERE / "manifest.json").read_text())["key"]
+    key = json.loads((HERE / "extension.json").read_text())["key"]
     digest = hashlib.sha256(base64.b64decode(key)).hexdigest()[:32]
     return "chrome-extension://" + "".join(chr(97 + int(c, 16)) for c in digest) + "/"
 
 
 def install(browser):
+    # Omarchy treats a checked-in browser/manifest.json as a second shell plugin.
+    # Materialize Chromium's manifest only when the user sets up the companion.
+    manifest = HERE / "manifest.json"
+    template = (HERE / "extension.json").read_bytes()
+    if manifest.is_symlink():
+        raise ValueError("Refusing to write a linked extension manifest")
+    if not manifest.exists() or manifest.read_bytes() != template:
+        if manifest.exists():
+            raise ValueError("Existing browser/manifest.json differs. Back it up and move it before setup.")
+        with manifest.open("xb") as output:
+            output.write(template)
     folder = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / BROWSERS[browser]
     target = folder / "NativeMessagingHosts" / "madn.ytdlp.json"
     target.parent.mkdir(parents=True, exist_ok=True)

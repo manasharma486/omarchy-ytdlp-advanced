@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "madn.ytdlp",
   "name": "yt-dlp Advanced",
-  "version": "4.1.1",
+  "version": "4.1.2",
   "author": "MadN",
   "license": "MIT",
   "description": "Queue downloads, inspect formats and schedule recordings from the bar.",

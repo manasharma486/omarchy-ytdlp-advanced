@@ -1,6 +1,8 @@
 import io
 import json
 import struct
+import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 from browser import host
@@ -22,3 +24,19 @@ class Browser(unittest.TestCase):
         run.assert_not_called()
         self.assertTrue(host.receive(frame(url="https://example.org", mode="subtitles", languages="hi")))
         self.assertEqual(json.loads(run.call_args.args[0][-1]), {"mode":"subtitles","languages":"hi"})
+
+    def test_setup_creates_manifest_for_each_browser(self):
+        original = (host.HERE / "extension.json").read_bytes()
+        with tempfile.TemporaryDirectory() as temp, patch.object(host, "HERE", Path(temp)), \
+                patch.dict("os.environ", XDG_CONFIG_HOME=temp), patch("builtins.print"):
+            (host.HERE / "extension.json").write_bytes(original)
+            manifest = host.HERE / "manifest.json"
+            for browser, folder in host.BROWSERS.items():
+                host.install(browser)
+                self.assertEqual(manifest.read_bytes(), original)
+                target = host.HERE / folder / "NativeMessagingHosts/madn.ytdlp.json"
+                self.assertEqual(json.loads(target.read_text())["allowed_origins"], [host.origin()])
+            manifest.write_text("custom")
+            with self.assertRaises(ValueError):
+                host.install("chromium")
+            self.assertEqual(manifest.read_text(), "custom")
