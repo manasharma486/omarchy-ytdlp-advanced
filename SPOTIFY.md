@@ -21,6 +21,10 @@ Reading a playlist from a Spotify link uses the official Spotify Web API and nee
 
 ## Offline files
 
+For a single playlist, open [Exportify](https://exportify.app/), review the third-party permissions and sign in through Spotify. Choose **Export** beside your playlist. If you used **Export All**, extract the ZIP first.
+
+In **Tools → Spotify**, choose **CSV / JSON file**, paste the full path to the CSV, select **This is my playlist** and click **Import**. Network lookups can stay off for this step. Spotify’s full account data archive can contain multiple playlists and needs conversion to the single-playlist format below.
+
 Export the playlist with any tool that produces CSV or JSON and import the file by absolute path. Files are UTF-8, up to 8 MiB and 10,000 tracks. Symbolic links are not followed.
 
 - **CSV** needs a header row with a title column. Recognized names, ignoring case and punctuation: `Track Name`, `title`, `name`, `track`, `song` for the title, `Artist Name(s)`, `artists`, `artist` for artists separated by `;` or `,`, `Duration (ms)` or `duration` as seconds or `m:ss`, and `Track URI`, `Spotify ID`, `id` or `uri` for the Spotify ID. Comma, semicolon and tab delimiters are detected.
