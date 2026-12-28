@@ -363,3 +363,51 @@ class QueueCLI(unittest.TestCase):
         (self.home / "-videos").mkdir()
         self.assertEqual(self.cli("folders", "--", "-v"), [str(self.home / "-videos") + "/"])
         self.assertEqual(self.cli("list"), [])
+
+    def wait_marker(self, name):
+        deadline = time.monotonic() + 8
+        while not (self.home / name).exists():
+            if time.monotonic() > deadline:
+                self.fail(f"Missing worker marker {name}")
+            time.sleep(.05)
+
+    def test_storage_recovers_without_killing_sibling(self):
+        with (self.home / "jobs.py").open("a") as module:
+            module.write("""
+original_save = _save
+def _save(db, job):
+    if job["status"] == "completed" and not (Path.home() / "recovered").exists():
+        (Path.home() / "full").touch()
+        raise sqlite3.OperationalError("database or disk is full")
+    original_save(db, job)
+""")
+        first, sibling = self.add("first"), self.add("sibling")
+        self.wait_job(first, "running", 42.5)
+        self.wait_job(sibling, "running", 42.5)
+        (self.home / "first").touch()
+        self.wait_marker("full")
+        (self.home / "recovered").touch()
+        (self.home / "sibling").touch()
+        self.wait_job(first, "completed")
+        self.wait_job(sibling, "completed")
+        self.assertEqual(len((self.home / "calls").read_text().splitlines()), 2)
+
+    def test_transcript_conversion_does_not_lock_queue(self):
+        with (self.home / "captions.py").open("a") as module:
+            module.write("""
+import time
+original_finish = finish_transcripts
+def finish_transcripts(*args):
+    (Path.home() / "converting").touch()
+    deadline = time.monotonic() + 5
+    while not (Path.home() / "converted").exists():
+        if time.monotonic() > deadline:
+            raise ValueError("Queue was blocked during conversion")
+        time.sleep(.05)
+    return original_finish(*args)
+""")
+        job = self.add("captions", mode="transcript", dest=str(self.home))
+        self.wait_marker("converting")
+        self.assertEqual(self.cli("list")[0]["status"], "running")
+        (self.home / "converted").touch()
+        self.wait_job(job, "completed")
