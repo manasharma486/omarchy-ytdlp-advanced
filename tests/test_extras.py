@@ -199,8 +199,43 @@ class Automation(unittest.TestCase):
         self.cli("add", URL, "--preset", "Clips", "--options", '{"quality":"720"}')
         self.enqueue.assert_called_once_with(URL, {"quality": "720", "mode": "video"})
         self.assertEqual(self.cli("presets")["Clips"]["quality"], "480")
-        self.assertEqual(self.cli("forget", "Clips"), {})
+        self.assertNotIn("Clips", self.cli("forget", "Clips"))
         self.assertEqual((extras.state() / "automation.json").stat().st_mode & 0o777, 0o600)
+
+    def test_playlist_defaults(self):
+        from download import build_args
+        presets = self.cli("presets")
+        self.assertEqual(set(presets), {"Songs", "Videos", "Private Songs", "Private Videos"})
+        for name, options in presets.items():
+            with self.subTest(name=name):
+                self.cli("add", URL, "--preset", name)
+                self.enqueue.assert_called_with(URL, options)
+                args = build_args(URL, options)
+                self.assertIn("--yes-playlist", args)
+                self.assertIn("--no-overwrites", args)
+                self.assertIn("%(playlist_index)s", args[args.index("--output") + 1])
+                self.assertEqual("-x" in args, name.endswith("Songs"))
+                if name.endswith("Songs"):
+                    self.assertEqual(args[args.index("--audio-format") + 1], "mp3")
+                    self.assertEqual(args[args.index("--audio-quality") + 1], "320K")
+                else:
+                    self.assertEqual(options["quality"], "best")
+                if name.startswith("Private"):
+                    self.assertEqual(args[args.index("--cookies-from-browser") + 1], "chromium")
+                else:
+                    self.assertNotIn("--cookies-from-browser", args)
+
+    def test_existing_and_deleted_defaults(self):
+        with extras.store() as data:
+            data["presets"]["Private Songs"] = {"mode": "video"}
+        self.assertEqual(self.cli("presets")["Private Songs"], {"mode": "video"})
+        for name in ("Private Songs", "Videos"):
+            self.cli("forget", name)
+            self.assertNotIn(name, self.cli("presets"))
+            with self.assertRaises(ValueError):
+                self.cli("add", URL, "--preset", name)
+        self.cli("save", "Videos", "--options", '{"quality":"720"}')
+        self.assertEqual(self.cli("presets")["Videos"], {"quality": "720"})
 
     def test_stats(self):
         clip = self.home / "file"

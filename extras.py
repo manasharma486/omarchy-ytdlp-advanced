@@ -20,6 +20,19 @@ UNIT = "madn-ytdlp-schedule"
 UPDATES = "madn-ytdlp-update"
 
 
+def available_presets(data):
+    # Keep built-ins out of portable backups and leave existing user choices intact.
+    common = dict(playlist=True, organize="playlist", speed="auto", overwrite="skip",
+                  embed_metadata=True, filename="%(playlist_index)s - %(title)s [%(id)s].%(ext)s")
+    songs = dict(common, mode="audio", audio_format="mp3", audio_bitrate=320)
+    videos = dict(common, mode="video", quality="best")
+    defaults = {"Songs": songs, "Videos": videos,
+                "Private Songs": dict(songs, browser="chromium"),
+                "Private Videos": dict(videos, browser="chromium")}
+    hidden = data.get("hidden_presets", [])
+    return {k: v for k, v in defaults.items() if k not in hidden} | data["presets"]
+
+
 def state():
     base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     target = base / "madn.ytdlp"
@@ -404,17 +417,19 @@ def execute(args):
         return enqueue(args.url, parse_options(args.options))
     with store() as data:
         now = int(time.time())
-        presets, rules = data["presets"], data["rules"]
+        presets, rules = available_presets(data), data["rules"]
         if action in ("save", "forget", "presets"):
             if action == "save":
                 if not re.fullmatch(r"[\w .-]{1,64}", args.name) or not args.name.strip():
                     raise ValueError("Invalid preset name")
                 opts = parse_options(args.options)
                 validate("https://example.org/", opts)
-                presets[args.name] = opts
+                data["presets"][args.name] = opts
             elif action == "forget":
-                presets.pop(args.name, None)
-            return presets
+                data["presets"].pop(args.name, None)
+                if args.name in available_presets(data):
+                    data.setdefault("hidden_presets", []).append(args.name)
+            return available_presets(data)
         if action == "list":
             return list(rules.values())
         if action == "tick":

@@ -45,6 +45,16 @@ class TestPreferences(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             prefs.export_to(self.path)
 
+    def test_defaults_stay_local(self):
+        self.assertEqual(prefs.export_to(self.path)["presets"], 0)
+        doc = json.loads(Path(self.path).read_text())
+        doc["presets"]["Private Songs"] = {"mode": "video"}
+        Path(self.path).write_text(json.dumps(doc))
+        for preview in (True, False):
+            self.assertEqual(prefs.import_from(self.path, preview)["skipped"], 1)
+        with extras.store() as data:
+            self.assertEqual(data["presets"], {})
+
     def test_merge(self):
         with extras.store() as data:
             data["presets"]["P"] = {"quality": "720"}

@@ -1,9 +1,7 @@
-## v4.0.0 · Site presets, recovery and queue controls
+## v4.1.0 · Playlist presets
 
-Use Preferences to apply transfer and media choices by exact hostname, import or export portable presets, and review completion rates and daily totals. Drag waiting jobs to reorder them. Inspect links for access restrictions before adding them.
+Open the Preset menu and choose **Songs** for 320 kbps MP3 output or **Videos** for the best available video with audio. **Private Songs** and **Private Videos** use your signed-in Chromium session for playlists you can access. Select a public preset or Defaults to clear browser authentication before switching to an unrelated site.
 
-Enable stall recovery, sleep prevention or completion actions individually. The default clipboard behavior has changed. Use Paste or enable Watch clipboard for links in Preferences. Clipboard monitoring never starts a download.
+All four presets download the full playlist into a folder named for the playlist, number tracks in playlist order, embed metadata and skip existing files. Installing the plugin starts no downloads and reads no cookies.
 
-Tools now previews missing Arch packages before prompting for administrator authorization. The panel includes full English, German, French, Hindi, Mexican Spanish and Brazilian Portuguese label catalogs. Studio includes the v3.5.1 fixes.
-
-Access information depends on the source. Protected formats remain unavailable. Recovery can restart transfers, and changing downloaders does not guarantee better speed. Downloads use the existing queue and settings.
+New installations and upgrades include these presets. Your saved presets take priority when names match. Deleting a preset hides it across upgrades. Portable exports omit the built-in entries, and imports skip names already in use.

@@ -122,7 +122,8 @@ def import_from(value, preview, expected=None):
     with extras.store() as data:
         for key, values in sections.items():
             existing = data.get(key, {})
-            new = {k: v for k, v in values.items() if k not in existing}
+            occupied = extras.available_presets(data) if key == "presets" else existing
+            new = {k: v for k, v in values.items() if k not in occupied}
             result[key] = len(new)
             result["skipped"] += len(values) - len(new)
             if len(existing) + len(new) > MAX_ITEMS:
