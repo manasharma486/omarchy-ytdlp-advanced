@@ -1,0 +1,161 @@
+"""JSON command interface for the madn.ytdlp panel and integrations."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import selectors
+import signal
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def parse_args():
+    parser = Parser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("list", "worker", "stats", "clear"):
+        commands.add_parser(name)
+    for name in ("pause", "resume", "retry", "cancel", "remove", "open", "folder", "move"):
+        action = commands.add_parser(name)
+        action.add_argument("job_id")
+        if name == "move":
+            action.add_argument("direction", choices=("up", "down"))
+    for name in ("add", "inspect", "settings"):
+        action = commands.add_parser(name, allow_abbrev=False)
+        if name != "settings":
+            action.add_argument("url")
+        action.add_argument("--options", default="{}")
+    commands.add_parser("folders").add_argument("prefix")
+    args = vars(parser.parse_args())
+    if "options" in args:
+        options = json.loads(args["options"])
+        if not isinstance(options, dict):
+            raise ValueError("Options must be a JSON object")
+        args["options"] = options
+    if "url" in args:
+        url = args["url"]
+        parsed = urlsplit(url)
+        if (parsed.scheme not in ("https", "http") or not parsed.hostname
+                or any(c.isspace() or ord(c) < 32 for c in url)):
+            raise ValueError("Enter a valid HTTP or HTTPS URL")
+    return args
+
+
+def folders(prefix):
+    if prefix == "~":
+        prefix = "~/"
+    path = os.path.expanduser(prefix)
+    if not os.path.isabs(path):
+        path = os.path.join(Path.home(), path)
+    parent, name = os.path.split(path)
+    try:
+        with os.scandir(parent) as entries:
+            return sorted(entry.path + "/" for entry in entries
+                          if entry.name.startswith(name) and entry.is_dir()
+                          and (name.startswith(".") or not entry.name.startswith(".")))[:256]
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        return []
+
+
+def probe(argv):
+    """Read one bounded JSON response while draining diagnostics separately."""
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, start_new_session=True) as process:
+        deadline = time.monotonic() + 60
+        output, diagnostics = bytearray(), bytearray()
+        try:
+            with selectors.DefaultSelector() as streams:
+                streams.register(process.stdout, selectors.EVENT_READ, output)
+                streams.register(process.stderr, selectors.EVENT_READ, diagnostics)
+                while streams.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Format inspection timed out")
+                    for key, _ in streams.select(remaining):
+                        data = os.read(key.fd, 65536)
+                        if not data:
+                            streams.unregister(key.fd)
+                            continue
+                        key.data.extend(data)
+                        del diagnostics[:-2048]
+                        if len(output) > 16 * 1024 * 1024:
+                            raise ValueError("Format data exceeds 16 MiB")
+            if process.wait(timeout=max(0, deadline - time.monotonic())):
+                raise ValueError(diagnostics.decode(errors="replace").strip() or "Inspection failed")
+        finally:
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    return json.loads(output)
+
+
+def inspect(url, options):
+    import download
+    import engine
+
+    flags = download.inspect_args(url, options)
+    data = probe([engine.resolve(options.get("engine", "system")), *flags])
+    if data.get("entries") is not None:
+        data = next((entry for entry in data["entries"] if entry), {})
+    formats = []
+    for item in reversed(data.get("formats") or []):
+        if not item.get("format_id") or item.get("has_drm") or item.get("ext") == "mhtml":
+            continue
+        height = item.get("height")
+        resolution = item.get("resolution") or (f"{height}p" if height else "audio only")
+        size = item.get("filesize") or item.get("filesize_approx") or 0
+        formats.append({
+            "format_id": str(item["format_id"])[:128],
+            "ext": str(item.get("ext") or "")[:20],
+            "resolution": str(resolution)[:40],
+            "note": str(item.get("format_note") or "")[:80],
+            "size": int(size),
+            "video_only": item.get("acodec") == "none",
+        })
+        if len(formats) == 500:
+            break
+    if not formats:
+        raise ValueError("No downloadable formats found")
+    return {"title": str(data.get("title") or "")[:512], "formats": formats}
+
+
+def run(command, **kwargs):
+    if command == "folders":
+        return folders(**kwargs)
+    if command == "inspect":
+        return inspect(**kwargs)
+    from jobs import dispatch
+
+    if command in ("open", "folder"):
+        job = next((j for j in dispatch("list") if j["id"] == kwargs["job_id"]), None)
+        if job is None:
+            raise ValueError("Unknown job")
+        target = Path(job.get("path") or "")
+        if command == "folder":
+            target = target.parent if target.is_absolute() else Path(
+                job["options"].get("dest") or Path.home() / "Downloads")
+            if not target.is_absolute() or not target.is_dir():
+                raise ValueError("Folder not found")
+        elif job["status"] != "completed" or not target.is_absolute() or not target.is_file():
+            raise ValueError("No completed file found")
+        subprocess.Popen(["xdg-open", str(target)], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"path": str(target)}
+    return dispatch(command, **kwargs)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(run(**parse_args()), allow_nan=False))
+    except Exception as error:
+        print(json.dumps({"error": str(error) or type(error).__name__}))
+        sys.exit(1)

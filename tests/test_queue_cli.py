@@ -1,0 +1,318 @@
+"""Exercise the real CLI and detached worker with a local, gated fake downloader."""
+
+import concurrent.futures
+import fcntl
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+URL = "https://example.invalid/"
+
+ENGINE = '''
+from pathlib import Path
+
+def resolve(channel="system"):
+    return str(Path(__file__).resolve().with_name("fake-" + channel))
+'''
+
+DOWNLOAD = '''
+from pathlib import Path
+
+def build_args(url, options):
+    if not url.startswith("https://"):
+        raise ValueError("Invalid URL")
+    if url.endswith("/expired") and (Path.home() / "reject").exists():
+        raise ValueError("Rejected during revalidation")
+    return ["--ignore-config", "--", url]
+
+def inspect_args(url, options):
+    return ["--dump-single-json"] + build_args(url, options)
+'''
+
+# The release files let tests check the state at well-defined times, even
+# when CLI startup and polling take longer on a busy CI runner.
+FAKE = r'''
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+from urllib.parse import urlsplit
+
+home = Path.home()
+args = sys.argv[1:]
+assert args[-2] == "--" and "--ignore-config" in args
+name = urlsplit(args[-1]).path.strip("/")
+if "--dump-single-json" in args:
+    print(json.dumps({"title": "Track", "formats": [
+        {"format_id": "140", "ext": "m4a", "resolution": "audio only",
+         "format_note": "medium", "filesize": 12345},
+    ]}))
+    sys.exit()
+
+assert {"--progress-template", "--newline", "--progress", "--no-simulate"} <= set(args)
+assert "MADN_PROGRESS:" in " ".join(args)
+assert os.getsid(0) == os.getpgrp() == os.getpid()
+
+def terminate(signum, frame):
+    (home / (name + ".terminated")).touch()
+    sys.exit(1)
+
+signal.signal(signal.SIGTERM, terminate)
+with (home / "calls").open("a") as log:
+    print(json.dumps([Path(sys.argv[0]).name, args[-1]]), file=log)
+if name == "flaky" and not (home / "retry-ok").exists():
+    sys.exit("ERROR: offline")
+if name == "archived":
+    sys.exit()
+if name == "captions":
+    source = home / "title.en.vtt"
+    source.write_text("WEBVTT\n\n00:01.000 --> 00:02.000\nTranscript\n")
+    empty = home / "title.hi.vtt"
+    empty.touch()
+    print("MADN_SUBS:" + json.dumps([str(source), str(empty)]))
+    sys.exit()
+print("MADN_TITLE:" + json.dumps('A "quoted" title'), flush=True)
+print('MADN_PROGRESS:[" 42.5%","1MiB/s","00:02",1000,1048576]', flush=True)
+deadline = time.monotonic() + 15
+while not (home / name).exists() and not (home / "release-all").exists():
+    if time.monotonic() > deadline:
+        sys.exit("test gate timed out")
+    time.sleep(0.02)
+path = home / (name + " clip.mp4")
+path.touch()
+print("MADN_PATH:" + json.dumps(str(path)))
+'''
+
+
+class QueueCLI(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=ROOT)
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        for filename in ("main.py", "jobs.py", "captions.py"):
+            shutil.copyfile(ROOT / filename, self.home / filename)
+        (self.home / "engine.py").write_text(ENGINE)
+        (self.home / "download.py").write_text(DOWNLOAD)
+        for name in ("fake-system", "fake-nightly"):
+            exe = self.home / name
+            exe.write_text(f"#!{sys.executable}\n" + FAKE)
+            exe.chmod(0o700)
+        opener = self.home / "xdg-open"
+        opener.write_text(f"#!{sys.executable}\nimport sys\n"
+                          "from pathlib import Path\n"
+                          "path, = sys.argv[1:]\n"
+                          "(Path.home() / ('opened-' + Path(path).name)).touch()\n")
+        opener.chmod(0o700)
+        self.env = {
+            "HOME": str(self.home),
+            "PATH": str(self.home),
+            "TMPDIR": str(self.home),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        for key in ("STATE_HOME", "CACHE_HOME", "DATA_HOME", "CONFIG_HOME", "RUNTIME_DIR"):
+            path = self.home / key
+            path.mkdir(mode=0o700)
+            self.env["XDG_" + key] = str(path)
+        self.addCleanup(self.release_worker)
+
+    def release_worker(self):
+        (self.home / "release-all").touch()
+        lock = self.home / "STATE_HOME" / "madn.ytdlp" / "worker.lock"
+        if not lock.exists():
+            return
+        with lock.open() as handle:
+            deadline = time.monotonic() + 8
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        self.fail("detached worker did not shut down")
+                    time.sleep(0.05)
+
+    def cli(self, *args, error=False):
+        proc = subprocess.run(
+            [sys.executable, "main.py", *args], env=self.env, cwd=self.home,
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(len(proc.stdout.splitlines()), 1, (args, proc.stderr, proc.stdout))
+        result = json.loads(proc.stdout)
+        if error:
+            self.assertNotEqual(proc.returncode, 0, (args, result))
+            self.assertTrue(result["error"])
+        else:
+            self.assertEqual(proc.returncode, 0, (args, result, proc.stderr))
+        return result
+
+    def add(self, name, **options):
+        return self.cli("add", URL + name, "--options", json.dumps(options))["id"]
+
+    def wait_job(self, job_id, status, progress=None):
+        deadline = time.monotonic() + 8
+        while True:
+            jobs = self.cli("list")
+            job = next((j for j in jobs if j["id"] == job_id), None)
+            if job and job["status"] == status and (progress is None or job["progress"] == progress):
+                return job
+            if time.monotonic() >= deadline:
+                self.fail(f"expected {job_id} {status} at {progress}, got {jobs!r}")
+            time.sleep(0.05)
+
+    def test_progress_engine_and_history(self):
+        name = "sample?x=1&y=2"
+        job_id = self.add(name, engine="nightly", quality="720")
+        running = self.wait_job(job_id, "running", 42.5)
+        self.cli("open", job_id, error=True)
+        self.assertEqual(running["options"]["quality"], "720")
+        self.assertEqual(running["title"], 'A "quoted" title')
+        self.assertEqual(running["speed"], "1MiB/s")
+        self.assertEqual(running["eta"], "00:02")
+        self.assertEqual((running["bytes"], running["speed_bps"]), (1000, 1048576))
+        self.assertEqual(json.loads((self.home / "calls").read_text()), ["fake-nightly", URL + name])
+        (self.home / "sample").touch()
+        finished = self.wait_job(job_id, "completed")
+        self.assertEqual(finished["progress"], 100)
+        self.assertEqual(finished["path"], str(self.home / "sample clip.mp4"))
+        self.assertEqual(self.cli("stats")["completed"], 1)
+        for action, path in (("open", finished["path"]), ("folder", str(self.home))):
+            self.assertEqual(self.cli(action, job_id)["path"], path)
+            deadline = time.monotonic() + 3
+            while not (self.home / ("opened-" + Path(path).name)).exists():
+                if time.monotonic() >= deadline:
+                    self.fail(f"{action} did not launch xdg-open with {path}")
+                time.sleep(0.02)
+        self.cli("remove", job_id)
+        self.assertEqual(self.cli("list"), [])
+        self.assertTrue(Path(finished["path"]).exists())
+
+    def test_reorder_and_slot_release(self):
+        self.cli("settings", "--options", '{"concurrency":1}')
+        self.assertEqual(self.cli("settings")["concurrency"], 1)
+        first = self.add("first")
+        self.wait_job(first, "running", 42.5)
+        second = self.add("second")
+        third = self.add("third")
+        self.cli("move", third, "up")
+        self.assertEqual([j["id"] for j in self.cli("list") if j["status"] == "queued"],
+                         [third, second])
+        self.cli("pause", first)
+        self.wait_job(first, "paused")
+        self.wait_job(third, "running", 42.5)
+        self.assertTrue((self.home / "first.terminated").exists())
+        self.cli("remove", third, error=True)
+        self.cli("pause", second)
+        self.cli("cancel", third)
+        self.wait_job(third, "cancelled")
+        self.cli("clear")
+        self.assertEqual({j["id"] for j in self.cli("list")}, {first, second})
+        self.assertEqual(self.cli("stats")["paused"], 2)
+        self.cli("cancel", second)
+        (self.home / "first").touch()
+        self.cli("resume", first)
+        self.wait_job(first, "completed")
+        self.assertTrue((self.home / "third.terminated").exists())
+        self.assertEqual(self.cli("stats")["cancelled"], 1)
+
+    def test_recovers_interrupted_worker_without_signalling_stale_pid(self):
+        self.assertEqual(self.cli("list"), [])
+        state = self.home / "STATE_HOME" / "madn.ytdlp"
+        self.assertEqual(state.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((state / "jobs.db").stat().st_mode & 0o777, 0o600)
+        # Simulate a persisted running job and a new process reusing its PID.
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"],
+                                   env=self.env, cwd=self.home, start_new_session=True)
+        try:
+            job = {"id": "stale", "status": "running", "pid": sleeper.pid, "start_ticks": "-1"}
+            db = sqlite3.connect(state / "jobs.db")
+            try:
+                with db:
+                    db.execute("INSERT INTO jobs (id, pos, data) VALUES (?, 1, ?)",
+                               (job["id"], json.dumps(job)))
+            finally:
+                db.close()
+            self.cli("worker")
+            self.assertTrue(self.wait_job("stale", "failed")["error"])
+            self.assertIsNone(sleeper.poll())
+        finally:
+            sleeper.kill()
+            sleeper.wait(timeout=5)
+
+    def test_concurrent_adds_and_limited_workers(self):
+        self.cli("settings", "--options", '{"concurrency":2}')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            ids = set(pool.map(self.add, ("one", "two", "three", "four")))
+        jobs = self.cli("list")
+        self.assertEqual(len(ids), 4)
+        self.assertEqual({job["id"] for job in jobs}, ids)
+        for job in jobs[:2]:
+            self.wait_job(job["id"], "running", 42.5)
+        self.assertFalse(self.cli("worker")["started"])
+        stats = self.cli("stats")
+        self.assertEqual((stats["total"], stats["active"], stats["queued"]), (4, 2, 2))
+        (self.home / "release-all").touch()
+        for job_id in ids:
+            self.wait_job(job_id, "completed")
+        self.assertEqual(len((self.home / "calls").read_text().splitlines()), 4)
+
+    def test_failure_and_retry(self):
+        job_id = self.add("flaky")
+        self.assertIn("offline", self.wait_job(job_id, "failed")["error"])
+        (self.home / "retry-ok").touch()
+        (self.home / "flaky").touch()
+        self.cli("retry", job_id)
+        self.assertFalse(self.wait_job(job_id, "completed")["error"])
+        self.assertEqual(self.cli("stats")["total"], 1)
+
+    def test_archive_hit_and_partial_transcript(self):
+        archived = self.add("archived", archive=str(self.home / "archive.txt"))
+        captions = self.add("captions", mode="transcript", dest=str(self.home))
+        skipped = self.wait_job(archived, "completed")
+        self.assertEqual(skipped["message"], "Already downloaded")
+        self.assertFalse(skipped["path"])
+        transcript = self.wait_job(captions, "completed")
+        self.assertEqual(Path(transcript["path"]).read_text(), "Transcript\n")
+        self.assertIn("skipped", transcript["message"])
+
+    def test_worker_revalidates_pending_requests_and_continues(self):
+        self.cli("settings", "--options", '{"concurrency":1}')
+        first = self.add("first")
+        self.wait_job(first, "running", 42.5)
+        expired = self.add("expired")
+        last = self.add("last")
+        (self.home / "reject").touch()
+        (self.home / "release-all").touch()
+        self.assertIn("revalidation", self.wait_job(expired, "failed")["error"])
+        self.wait_job(last, "completed")
+        self.assertNotIn("/expired", (self.home / "calls").read_text())
+
+    def test_reject_invalid_input(self):
+        self.cli("add", URL, "--options", "{", error=True)
+        self.cli("add", URL, "--options", "[]", error=True)
+        self.cli("add", "file:///bad", "--options", "{}", error=True)
+        self.cli("settings", "--options", '{"concurrency":0}', error=True)
+        self.cli("cancel", "missing", error=True)
+        self.assertEqual(self.cli("list"), [])
+
+    def test_inspect_and_folder_completion(self):
+        result = self.cli("inspect", URL + "track", "--options", "{}")
+        self.assertEqual(result["title"], "Track")
+        audio, = result["formats"]
+        self.assertEqual((audio["format_id"], audio["ext"], audio["size"]), ("140", "m4a", 12345))
+        (self.home / "My Videos").mkdir()
+        (self.home / "My File").touch()
+        self.assertEqual([Path(p) for p in self.cli("folders", "~/My")], [self.home / "My Videos"])
+        (self.home / "-videos").mkdir()
+        self.assertEqual(self.cli("folders", "--", "-v"), [str(self.home / "-videos") + "/"])
+        self.assertEqual(self.cli("list"), [])
