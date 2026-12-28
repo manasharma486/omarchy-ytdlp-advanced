@@ -97,7 +97,7 @@ ColumnLayout {
     Layout.fillWidth: true
     uniformCellSizes: true
     Repeater {
-      model: ["batch", "engines", "doctor"]
+      model: ["batch", "spotify", "zip", "engines", "doctor"]
       delegate: Action {
         required property string modelData
         Layout.fillWidth: true
@@ -112,6 +112,19 @@ ColumnLayout {
     }
   }
   Label { visible: root.busy; text: root.trKey("busy") }
+  Spotify {
+    Layout.fillWidth: true
+    visible: root.visible && root.page === "spotify"
+    catalog: root.catalog
+    folder: root.options.dest || ""
+    onFailure: message => root.failure(message)
+  }
+  Archive {
+    Layout.fillWidth: true
+    visible: root.visible && root.page === "zip"
+    catalog: root.catalog
+    onFailure: message => root.failure(message)
+  }
   ColumnLayout {
     visible: root.page === "batch"
     Layout.fillWidth: true

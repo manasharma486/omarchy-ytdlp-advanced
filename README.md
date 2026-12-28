@@ -28,12 +28,14 @@ Download a playlist in order, save subtitles without video, or schedule a live r
 
 ![Omarchy bar widget with an active playlist, two waiting jobs and a paused transfer](preview.png)
 
-**[Install](#install) · [Queue](#queue-and-inspection) · [Presets](#playlist-presets) · [Advanced](#advanced-download-controls) · [Automation](#automation) · [Studio](#studio) · [Tools](#tools) · [Preferences](#preferences) · [Chromium](#browser-companion) · [Languages](#languages) · [Privacy](#privacy-and-local-data) · [Removal](#update-or-remove)**
+**[Install](#install) · [Queue](#queue-and-inspection) · [Presets](#playlist-presets) · [Advanced](#advanced-download-controls) · [Automation](#automation) · [Studio](#studio) · [Tools](#tools) · [Spotify](#spotify-import) · [ZIP](#zip-export) · [Preferences](#preferences) · [Chromium](#browser-companion) · [Languages](#languages) · [Privacy](#privacy-and-local-data) · [Removal](#update-or-remove)**
 
 ## Pick a task
 
 | I want to… | Where to start |
 | --- | --- |
+| Match my own Spotify playlist to YouTube Music links | [Spotify Import](#spotify-import) |
+| Put an existing media folder into one ZIP | [ZIP export](#zip-export) |
 | Download a playlist as numbered MP3s | [Songs preset](#playlist-presets) |
 | Save a private playlist I can access | [Private Songs or Private Videos](#sign-in) using my own Chromium session |
 | Get a particular resolution or track | [Inspect](#inspect-before-downloading) and [Media](#media) |
@@ -62,10 +64,11 @@ Look for the download arrow on the right of the bar. If the plugin is installed 
 
 | Component | When you need it |
 | --- | --- |
-| Python 3.11+ with SQLite, yt-dlp | Queue, format inspection and downloads. No additional Python packages are required by the plugin. |
+| Python 3.11+ with SQLite, yt-dlp | Queue, format inspection and downloads. Core downloads need no extra Python packages. |
 | FFmpeg and FFprobe | Merge, remux, cut, extract audio, process subtitles and run Studio media operations. |
 | wl-clipboard | Paste and optional clipboard monitoring. |
 | Deno or Node.js and compatible yt-dlp EJS components | JavaScript challenges on supported sites. Check Diagnostics if extraction fails. |
+| python-ytmusicapi | Optional metadata search in Spotify Import. The Spotify API also requires separate authorization for URL imports. Local file preview and ZIP creation use Python’s standard library. |
 | aria2 | Optional multi-connection download of eligible direct files. |
 | whisper-cpp and a compatible local model | Optional speech recognition. English translation needs a multilingual model. |
 | systemd user services, systemd-inhibit, NetworkManager | Timers and sleep prevention. Only network-restricted schedules need `nmcli`. |
@@ -531,6 +534,47 @@ python3 media.py normalize lesson.mp4 lesson.opus --target -16
 
 ## Tools
 
+### Spotify Import
+
+Use **Tools → Spotify** to match a track or transfer the metadata of your own playlist. Start with an offline CSV if you want to explore the interface without connecting an account. [Spotify setup, formats and troubleshooting](SPOTIFY.md)
+
+1. Choose a local file or paste a Spotify URL. Confirm that you have permission to transfer the metadata. Review titles, artist names and durations before searching.
+2. Choose whether to search YouTube Music. Searching shares track queries with a third-party service. The optional Python package is available on Arch as `python-ytmusicapi`. Spotify credentials stay separate from YouTube Music requests.
+3. Review proposed matches. Similar names, live recordings and covers can produce different versions. A confidence score is a ranking aid. Check alternatives or enter a corrected link where needed.
+4. Export the ordered results to a new JSON, CSV or links file. Repeated songs retain their positions. Keep exports private if they reveal personal listening preferences.
+
+The importer works with metadata and links only. It never starts media downloads. No AI model, background daemon or spotDL installation is needed. Search availability depends on the unofficial YouTube Music client. Offline import and ZIP creation work without it.
+
+For a Spotify link, select **Allow network lookups** and supply your own Spotify app credentials. A private playlist needs a user access token with playlist read permission. See [Spotify’s playlist endpoint](https://developer.spotify.com/personal/documentation/web-api/reference/get-playlists-items). To try the interface without an account, save these example rows as a UTF-8 CSV, select **CSV / JSON file**, and enter its absolute path.
+
+```csv
+title,artist,duration_ms
+Beyond the Bay,Demo Ensemble,160000
+Walking North,Demo Ensemble,161000
+```
+
+<details>
+<summary>View import setup, candidate review and export controls</summary>
+
+![The Spotify tab with optional network access and offline file selection](docs/screenshots/spotify.png)
+
+![Example matches, manual selection, corrections and export formats](docs/screenshots/spotify-review.png)
+
+These views use a demonstration playlist and simulated search results.
+
+</details>
+
+### ZIP export
+
+Use **Tools → ZIP** to share or back up local media you are authorized to copy. For an existing playlist, choose the playlist folder in the destination shown in History. Review what will be included before creating the archive. [ZIP details and limits](ZIP.md)
+
+1. Choose a local media file or folder. Optionally include related files such as subtitles.
+2. Preview the list and check for skipped files. Review sidecars for metadata that should stay private.
+3. Choose a new ZIP filename outside the source folder. Confirm that you can archive the files and start the operation.
+4. Open the ZIP to check the results. The original files remain in place. A ZIP is a convenient package for multiple files. Already compressed audio and video usually see little size reduction.
+
+![Preview of an authorized workshop folder with a subtitle, metadata and nested video](docs/screenshots/zip.png)
+
 ### Batch · Import a list of links
 
 1. Set the destination, media mode, format and transfer options you want for the whole batch. Each link receives the same current settings. Website rules are not looked up separately for every line. Batch jobs suppress the automatic folder-opening action.
@@ -787,7 +831,7 @@ The widget follows the Omarchy language setting. Choose English, Hindi, French, 
 - **Private playlist authentication is local to each installation.** The distributed setting is `"browser": "chromium"`. A browser name tells yt-dlp where to look on the current computer. No account, login database or session cookie accompanies the plugin. Sign in yourself, choose the appropriate profile and check the browser indicator before **Inspect** or **Add**.
 - **Only use trusted sites and engines.** A selected engine can access your session and send applicable cookies to the matching website. Choose **Defaults** to clear sign-in settings before moving to another site. A scheduled job or retry uses its saved choices. Changing the panel does not edit existing jobs.
 - **Protect local state.** The default directory is `~/.local/state/madn.ytdlp` under the XDG state directory. It can contain the job database, URLs, filenames, profile names, request options, automation rules, archives and managed engines. Keep it out of shared folders and bug reports. Metadata sidecars, signed URLs and terminal output may also contain sensitive information.
-- **Check external connections.** Inspect and download contact the source. Managed engine updates use GitHub. SponsorBlock queries an external service when you choose it. Studio processes local files on the computer. The companion uses native messaging, and clipboard watching is opt-in.
+- **Check external connections.** Inspect and download contact the source. Managed engine updates use GitHub. SponsorBlock queries an external service when you choose it. Studio processes local files on the computer. Spotify URL imports contact Spotify. Opting into online matching sends track queries to YouTube Music. The companion uses native messaging, and clipboard watching is opt-in.
 - **Respect access limits.** A private preset uses existing access. It does not grant a subscription or decrypt protected streams. Never share a cookies file to help someone reproduce an issue.
 
 ## Troubleshooting

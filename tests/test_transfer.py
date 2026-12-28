@@ -1,0 +1,688 @@
+import csv
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import spotify  # noqa: E402
+import transfer  # noqa: E402
+import ytmusic  # noqa: E402
+
+SECRET = "s3cr3t-token-value-0123456789"
+HEADER = "Track Name,Artist Name(s),Duration (ms),Track URI,Album Name,ISRC\n"
+SONGS = {  # title -> (artist, duration_ms, spotify id, video id)
+    "Alpha": ("Ann", 200000, "A" * 22, "aaaaaaaaaa1"),
+    "Beta": ("Bob", 180000, "B" * 22, "bbbbbbbbbb1"),
+    "Gamma": ("Cy", 240000, "C" * 22, "ccccccccccc"),
+    "Delta": ("Dee", 150000, "D" * 22, "ddddddddddd"),
+    "Echo": ("Eve", 210000, "E" * 22, "eeeeeeeeeee"),
+}
+
+
+def line(title):
+    artist, length, ident, _ = SONGS[title]
+    return f"{title},{artist},{length},spotify:track:{ident},Secret Album,USABC1234567\n"
+
+
+def song(title, artist, seconds, video):
+    return {"resultType": "song", "videoId": video, "title": title, "artists": [{"name": artist, "id": "x"}],
+            "album": {"name": "Secret Album"}, "duration": f"{seconds // 60}:{seconds % 60:02d}",
+            "duration_seconds": seconds, "isExplicit": True}
+
+
+class Search:
+    """Offline stand-in for the YouTube Music song search."""
+
+    def __init__(self, missing=("Gamma",), failing=()):
+        self.calls, self.missing, self.failing, self.lock = [], set(missing), set(failing), threading.Lock()
+
+    def __call__(self, query):
+        title = next(name for name in SONGS if name.lower() in query.lower())
+        with self.lock:
+            self.calls.append(title)
+        if title in self.failing:
+            raise OSError("search backend down")
+        if title in self.missing:
+            return []
+        artist, length, _, video = SONGS[title]
+        results = [song(title, artist, length // 1000, video)]
+        if title == "Beta":
+            results += [song("Beta (Live)", artist, 260, "bbbbbbbbbb2"), song("Beta", "Other Band", 181, "bbbbbbbbbb3")]
+        return results
+
+
+class TransferCase(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        (self.root / "home").mkdir()
+        (self.root / "out").mkdir()
+        self.env = {"HOME": str(self.root / "home"), "XDG_STATE_HOME": str(self.root / "state")}
+        patcher = mock.patch.dict(os.environ, self.env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("SPOTIFY_ACCESS_TOKEN", "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET"):
+            os.environ.pop(name, None)
+        self.search = Search()
+        hook = mock.patch.object(transfer, "SEARCH", self.search)
+        hook.start()
+        self.addCleanup(hook.stop)
+        self.state = self.root / "state" / "madn.ytdlp" / "transfer"
+        self.csv = self.root / "list.csv"
+
+    def call(self, cancelled=lambda: False, **request):
+        events = []
+        code = transfer.run(request, events.append, cancelled)
+        json.dumps(events)  # every event must be serialisable
+        return events, code
+
+    def done(self, **request):
+        events, code = self.call(**request)
+        self.assertEqual((events[-1]["event"], code), ("done", 0), events[-1])
+        return events[-1]
+
+    def expect_error(self, **request):
+        events, code = self.call(**request)
+        self.assertEqual((events[-1]["event"], code, len(events)), ("error", 1, 1), events)
+        self.assertLessEqual(len(events[-1]["error"]), 400)
+        return events[-1]["error"]
+
+    def load(self, *titles):
+        self.csv.write_text(HEADER + "".join(map(line, titles)), encoding="utf-8")
+        return self.done(action="import", own=True, source={"kind": "file", "value": str(self.csv)})
+
+    def rows(self, session):
+        return self.done(action="show", session=session)["rows"]
+
+    def export(self, session, form, name=None):
+        dest = self.root / "out" / (name or f"list.{form}")
+        result = self.done(action="export", session=session, format=form, dest=str(dest))
+        self.assertEqual(result["path"], str(dest))
+        return result, dest.read_text(encoding="utf-8")
+
+
+class ImportTests(TransferCase):
+    def test_import_requires_ownership_confirmation(self):
+        self.csv.write_text(HEADER + line("Alpha"))
+        for own in (None, False, "yes", 1):
+            request = {"action": "import", "source": {"kind": "file", "value": str(self.csv)}}
+            if own is not None:
+                request["own"] = own
+            self.assertIn("own playlist", self.expect_error(**request))
+        self.assertEqual(list(self.state.glob("*.json")), [])
+
+    def test_url_import_requires_network_and_points_to_file_import(self):
+        with mock.patch.object(spotify, "fetch") as fetch:
+            error = self.expect_error(action="import", own=True, source={"kind": "url", "value": "spotify:playlist:" + "P" * 22})
+            self.expect_error(action="import", own=True, network="true",
+                      source={"kind": "url", "value": "spotify:playlist:" + "P" * 22})
+        fetch.assert_not_called()
+        self.assertIn("Network", error)
+        self.assertIn("CSV or JSON file", error)
+
+    def test_url_import_passes_credentials_and_never_stores_them(self):
+        seen = {}
+
+        def fetch(url, credentials=None, cancelled=None, progress=None):
+            seen.update(url=url, credentials=credentials)
+            progress(1, 2)
+            progress(2, 2)
+            return {"kind": "playlist", "id": "P" * 22, "name": "Mine", "total": 2, "tracks": [
+                {"title": "Alpha", "artists": ["Ann"], "duration_ms": 200000, "spotify_id": "A" * 22,
+                 "album": "Secret Album", "isrc": "USABC1234567", "explicit": True, "added_by": "me"},
+                {"title": "Beta", "artists": ["Bob"], "duration_ms": 180000, "spotify_id": "B" * 22}]}
+
+        url = "https://open.spotify.com/playlist/" + "P" * 22 + "?si=sharetoken123"
+        with mock.patch.object(spotify, "fetch", fetch):
+            events, code = self.call(action="import", own=True, network=True, source={"kind": "url", "value": url},
+                                     credentials={"token": SECRET})
+            again = self.done(action="import", own=True, network=True, credentials={"token": SECRET},
+                              source={"kind": "url", "value": "spotify:playlist:" + "P" * 22})
+        self.assertEqual(code, 0)
+        self.assertEqual(seen["credentials"], {"token": SECRET})
+        self.assertEqual([e for e in events if e["event"] == "progress"],
+                         [{"event": "progress", "done": 1, "total": 2}, {"event": "progress", "done": 2, "total": 2}])
+        done = events[-1]
+        self.assertEqual((done["name"], done["count"], done["added"], done["kept"]), ("Mine", 2, 2, 0))
+        self.assertEqual((again["session"], again["added"], again["kept"]), (done["session"], 0, 2))
+        stored = (self.state / f"{done['session']}.json").read_text()
+        for word in (SECRET, "sharetoken123", "Secret Album", "USABC1234567", "explicit", "added_by"):
+            self.assertNotIn(word, stored + json.dumps(events))
+        session = json.loads(stored)
+        self.assertEqual(session["source"], {"kind": "url", "value": "https://open.spotify.com/playlist/" + "P" * 22})
+        self.assertEqual(sorted(session), ["id", "name", "rows", "source", "updated", "version"])
+        self.assertEqual(sorted(session["rows"][0]["track"]), ["artists", "duration_ms", "spotify_id", "title"])
+
+    def test_credentials_are_scrubbed_from_errors(self):
+        def fetch(url, credentials=None, cancelled=None, progress=None):
+            raise ValueError(f"HTTP 401 for Bearer {credentials['token']} " + "x" * 600)
+
+        with mock.patch.object(spotify, "fetch", fetch):
+            error = self.expect_error(action="import", own=True, network=True, credentials={"token": SECRET},
+                              source={"kind": "url", "value": "spotify:playlist:" + "P" * 22})
+        self.assertNotIn(SECRET, error)
+        self.assertIn("***", error)
+        with mock.patch.dict(os.environ, {"SPOTIFY_CLIENT_ID": "client-id-123", "SPOTIFY_CLIENT_SECRET": SECRET}), \
+                mock.patch.object(spotify, "fetch", side_effect=OSError(f"bad {SECRET} client-id-123")):
+            error = self.expect_error(action="import", own=True, network=True,
+                              source={"kind": "url", "value": "spotify:playlist:" + "P" * 22})
+            status = self.done(action="status")
+        self.assertEqual(error, "bad *** ***")
+        self.assertEqual(status["credentials"], "client")
+        self.assertNotIn(SECRET, json.dumps(status))
+
+    def test_cancelled_fetch_reports_cancelled_and_saves_nothing(self):
+        def fetch(url, credentials=None, cancelled=None, progress=None):
+            raise spotify.Cancelled("Cancelled")
+
+        with mock.patch.object(spotify, "fetch", fetch):
+            events, code = self.call(action="import", own=True, network=True,
+                                     source={"kind": "url", "value": "spotify:playlist:" + "P" * 22})
+        self.assertEqual((events, code), ([{"event": "cancelled"}], 0))
+        self.assertEqual(list(self.state.glob("*.json")), [])
+
+    def test_cancelled_file_import_saves_nothing(self):
+        self.csv.write_text(HEADER + line("Alpha"))
+        events, code = self.call(lambda: True, action="import", own=True, source={"kind": "file", "value": str(self.csv)})
+        self.assertEqual((events, code), ([{"event": "cancelled"}], 0))
+        self.assertEqual(list(self.state.glob("*.json")), [])
+
+    def test_symlinked_file_is_not_imported(self):
+        self.csv.write_text(HEADER + line("Alpha"))
+        alias = self.root / "alias.csv"
+        alias.symlink_to(self.csv)
+        self.expect_error(action="import", own=True, source={"kind": "file", "value": str(alias)})
+        self.assertEqual(list(self.state.glob("*.json")), [])
+
+    def test_empty_or_failed_reimport_keeps_the_saved_session(self):
+        session = self.load("Alpha", "Beta")["session"]
+        self.done(action="match", session=session, network=True)
+        before = (self.state / f"{session}.json").read_bytes()
+        for content in (HEADER + ",,,\n", HEADER, "", "Album\nx\n", "\xff\xfe"):
+            self.csv.write_bytes(content.encode("latin-1"))
+            self.expect_error(action="import", own=True, source={"kind": "file", "value": str(self.csv)})
+            self.assertEqual((self.state / f"{session}.json").read_bytes(), before)
+        empty = {"kind": "playlist", "id": "P" * 22, "name": "Mine", "total": 0, "tracks": []}
+        with mock.patch.object(spotify, "fetch", return_value=empty):
+            error = self.expect_error(action="import", own=True, network=True,
+                              source={"kind": "url", "value": "spotify:playlist:" + "P" * 22})
+        self.assertIn("No tracks", error)
+        self.assertEqual([p.name for p in self.state.glob("*.json")], [f"{session}.json"])
+
+    def test_file_import_then_show_keeps_only_track_fields(self):
+        done = self.load("Alpha", "Beta", "Alpha")
+        self.assertEqual((done["name"], done["count"], done["added"], done["kept"]), ("list", 3, 3, 0))
+        rows = self.rows(done["session"])
+        self.assertEqual([row["index"] for row in rows], [0, 1, 2])
+        self.assertEqual(rows[0]["track"], {"title": "Alpha", "artists": ["Ann"], "duration_ms": 200000,
+                                            "spotify_id": "A" * 22})
+        self.assertEqual([row["match"] for row in rows], [None, None, None])
+        path = self.state / f"{done['session']}.json"
+        self.assertNotIn("Secret Album", path.read_text())
+        self.assertNotIn("USABC", path.read_text())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+        self.assertEqual([p.name for p in self.state.iterdir() if p.name.endswith(".tmp")], [])
+        status = self.done(action="status")
+        self.assertEqual(status["credentials"], "none")
+        self.assertIsInstance(status["ytmusicapi"], bool)
+        self.assertEqual([(s["id"], s["name"], s["count"], s["matched"]) for s in status["sessions"]],
+                         [(done["session"], "list", 3, 0)])
+
+    def test_file_source_must_be_absolute_and_known_kind(self):
+        self.assertIn("absolute", self.expect_error(action="import", own=True, source={"kind": "file", "value": "list.csv"}))
+        self.expect_error(action="import", own=True, source={"kind": "ftp", "value": "x"})
+        self.assertIn("source", self.expect_error(action="import", own=True))
+
+    def test_relative_state_home_falls_back_to_home(self):
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": "relative/state"}):
+            self.load("Alpha")
+        self.assertTrue(list((self.root / "home/.local/state/madn.ytdlp/transfer").glob("*.json")))
+
+    def test_reimport_after_append_and_reorder_keeps_matches(self):
+        session = self.load("Alpha", "Beta", "Gamma")["session"]
+        self.done(action="match", session=session, network=True)
+        before = {row["track"]["title"]: row["match"] for row in self.rows(session)}
+        searched = list(self.search.calls)
+        again = self.load("Gamma", "Echo", "Beta", "Alpha", "Beta")
+        self.assertEqual((again["session"], again["count"], again["added"], again["kept"]), (session, 5, 1, 4))
+        rows = self.rows(session)
+        self.assertEqual([row["track"]["title"] for row in rows], ["Gamma", "Echo", "Beta", "Alpha", "Beta"])
+        self.assertEqual([row["match"] for row in rows],
+                         [before["Gamma"], None, before["Beta"], before["Alpha"], before["Beta"]])
+        self.assertEqual(self.search.calls, searched)  # import never searches
+        self.done(action="match", session=session, network=True)
+        self.assertEqual(self.search.calls, searched + ["Echo"])
+
+
+class MatchTests(TransferCase):
+    def test_match_requires_network(self):
+        session = self.load("Alpha")["session"]
+        self.assertIn("Network", self.expect_error(action="match", session=session))
+        self.assertEqual(self.search.calls, [])
+        self.assertIn("session", self.expect_error(action="match", network=True))
+        self.assertIn("Unknown session", self.expect_error(action="match", network=True, session="0" * 16))
+        self.assertIn("Unknown session", self.expect_error(action="show", session="../../etc/passwd"))
+
+    def test_match_emits_progressive_events_and_summary(self):
+        session = self.load("Alpha", "Beta", "Gamma", "Alpha")["session"]
+        events, code = self.call(action="match", session=session, network=True)
+        self.assertEqual(code, 0)
+        matches = {e["index"]: e["match"] for e in events if e["event"] == "match"}
+        self.assertEqual(sorted(matches), [0, 1, 2, 3])
+        progress = [(e["done"], e["total"]) for e in events if e["event"] == "progress"]
+        self.assertEqual(progress, [(1, 4), (2, 4), (3, 4), (4, 4)])
+        self.assertEqual(events[-1], {"event": "done", "matched": 3, "uncertain": 0, "missing": 1, "errors": 0})
+        self.assertEqual(sorted(set(self.search.calls)), ["Alpha", "Beta", "Gamma"])
+        self.assertEqual(self.search.calls.count("Alpha"), 1)  # the repeat is searched once
+        self.assertEqual(matches[0], matches[3])
+        first = matches[0]
+        self.assertEqual((first["status"], first["selected"], first["corrected"]), ("matched", 0, False))
+        self.assertEqual(first["candidates"][0]["url"], "https://music.youtube.com/watch?v=aaaaaaaaaa1")
+        self.assertEqual(sorted(first["candidates"][0]), ["artists", "duration_s", "score", "title", "url", "video_id"])
+        self.assertLessEqual(len(matches[1]["candidates"]), 3)
+        self.assertEqual((matches[2]["status"], matches[2]["candidates"], matches[2]["selected"]), ("missing", [], None))
+        self.assertEqual([row["match"] for row in self.rows(session)], [matches[i] for i in range(4)])
+        stored = (self.state / f"{session}.json").read_text()
+        self.assertNotIn("Secret Album", stored + json.dumps(events))
+        self.assertEqual(self.done(action="status")["sessions"][0]["matched"], 3)
+
+    def test_match_resumes_after_cancel_without_searching_again(self):
+        session = self.load("Alpha", "Beta", "Delta", "Echo", "Alpha")["session"]
+        with mock.patch.object(transfer, "SAVE_EVERY", 1):
+            events, code = self.call(lambda: len(self.search.calls) >= 2, action="match", session=session, network=True)
+        self.assertEqual((events[-1]["event"], code), ("cancelled", 0))
+        self.assertEqual(events[-1]["session"], session)
+        saved = [row for row in self.rows(session) if row["match"]]
+        self.assertEqual(len(saved), len([e for e in events if e["event"] == "match"]))
+        self.assertEqual(events[-1]["done"], len(saved))
+        events, code = self.call(action="match", session=session, network=True)
+        self.assertEqual(events[-1], {"event": "done", "matched": 5, "uncertain": 0, "missing": 0, "errors": 0})
+        self.assertEqual(sorted(self.search.calls), ["Alpha", "Beta", "Delta", "Echo"])  # each exactly once overall
+        self.assertEqual({e["index"] for e in events if e["event"] == "match"} & {row["index"] for row in saved}, set())
+        before = list(self.search.calls)
+        events, _ = self.call(action="match", session=session, network=True)
+        self.assertEqual(events, [{"event": "done", "matched": 5, "uncertain": 0, "missing": 0, "errors": 0}])
+        self.assertEqual(self.search.calls, before)
+
+    def test_retry_only_redoes_missing_and_error(self):
+        self.search.failing = {"Delta"}
+        session = self.load("Alpha", "Gamma", "Delta")["session"]
+        done = self.done(action="match", session=session, network=True)
+        self.assertEqual(done, {"event": "done", "matched": 1, "uncertain": 0, "missing": 1, "errors": 1})
+        failed = self.rows(session)[2]["match"]
+        self.assertEqual(failed["status"], "error")
+        self.assertTrue(failed["error"])
+        self.search.calls.clear()
+        self.done(action="match", session=session, network=True)
+        self.assertEqual(self.search.calls, [])  # without retry nothing is searched again
+        self.search.missing, self.search.failing = set(), set()
+        events, _ = self.call(action="match", session=session, network=True, retry=True)
+        self.assertEqual(sorted(self.search.calls), ["Delta", "Gamma"])
+        self.assertEqual(sorted(e["index"] for e in events if e["event"] == "match"), [1, 2])
+        self.assertEqual(events[-1], {"event": "done", "matched": 3, "uncertain": 0, "missing": 0, "errors": 0})
+        self.assertNotIn("error", self.rows(session)[2]["match"])
+
+
+    def test_interrupted_repeat_is_filled_from_its_twin(self):
+        session = self.load("Alpha", "Beta", "Alpha")["session"]
+        self.done(action="match", session=session, network=True)
+        path = self.state / f"{session}.json"
+        data = json.loads(path.read_text())
+        data["rows"][2]["match"] = None  # interrupted between the two callbacks of one search
+        path.write_text(json.dumps(data))
+        self.search.calls.clear()
+        events, _ = self.call(action="match", session=session, network=True)
+        self.assertEqual([e["index"] for e in events if e["event"] == "match"], [2])
+        self.assertEqual(events[-1], {"event": "done", "matched": 3, "uncertain": 0, "missing": 0, "errors": 0})
+        rows = self.rows(session)
+        self.assertEqual(rows[2]["match"], rows[0]["match"])
+        self.assertEqual(self.search.calls, [])
+
+
+class SelectTests(TransferCase):
+    def matched(self, *titles):
+        session = self.load(*titles)["session"]
+        self.done(action="match", session=session, network=True)
+        return session
+
+    def test_select_by_index_updates_repeats_and_persists(self):
+        session = self.matched("Beta", "Alpha", "Beta")
+        candidates = self.rows(session)[0]["match"]["candidates"]
+        self.assertGreaterEqual(len(candidates), 2)
+        done = self.done(action="select", session=session, index=2, choice=1)
+        self.assertEqual((done["index"], done["indices"]), (2, [0, 2]))
+        self.assertEqual(done["match"]["confidence"], candidates[1]["score"])
+        self.assertLess(candidates[1]["score"], candidates[0]["score"])
+        self.assertEqual((done["match"]["selected"], done["match"]["corrected"], done["match"]["status"]),
+                         (1, True, "matched"))
+        rows = self.rows(session)
+        self.assertEqual(rows[0]["match"], rows[2]["match"])
+        self.assertEqual(rows[0]["match"], done["match"])
+        self.assertFalse(rows[1]["match"]["corrected"])
+        _, links = self.export(session, "links")
+        self.assertEqual(links.splitlines(), [candidates[1]["url"], "https://music.youtube.com/watch?v=aaaaaaaaaa1",
+                                              candidates[1]["url"]])
+        for bad in (3, -1, True, "0", 1.0):
+            self.expect_error(action="select", session=session, index=0, choice=bad)
+        self.expect_error(action="select", session=session, index=9, choice=0)
+        self.assertIn("choice", self.expect_error(action="select", session=session, index=0))
+
+    def test_select_by_link_and_null(self):
+        session = self.matched("Gamma", "Alpha")
+        done = self.done(action="select", session=session, index=0,
+                         choice={"link": "https://www.youtube.com/watch?v=zzzzzzzzzzz&list=PL123"})
+        chosen = done["match"]
+        self.assertEqual((chosen["status"], chosen["selected"], chosen["corrected"], chosen["confidence"]),
+                         ("matched", 0, True, 1.0))
+        self.assertEqual(chosen["candidates"][0]["url"], "https://music.youtube.com/watch?v=zzzzzzzzzzz")
+        # a link to an already listed candidate selects it instead of duplicating it
+        done = self.done(action="select", session=session, index=1, choice={"link": "https://youtu.be/aaaaaaaaaa1"})
+        self.assertEqual((done["match"]["selected"], len(done["match"]["candidates"])), (0, 1))
+        self.assertEqual(done["match"]["candidates"][0]["title"], "Alpha")
+        for link in ("https://example.org/watch?v=zzzzzzzzzzz", "javascript:alert(1)", "", 5):
+            self.expect_error(action="select", session=session, index=0, choice={"link": link})
+        cleared = self.done(action="select", session=session, index=1, choice=None)["match"]
+        self.assertEqual((cleared["selected"], cleared["corrected"], cleared["status"]), (None, False, "uncertain"))
+        result, links = self.export(session, "links")
+        self.assertEqual(links, "https://music.youtube.com/watch?v=zzzzzzzzzzz\n")
+        self.assertEqual((result["rows"], result["skipped"]), (1, 1))
+
+    def test_manual_link_before_any_search_updates_every_repeat(self):
+        session = self.load("Alpha", "Beta", "Alpha", "Echo")["session"]
+        self.assertIsNone(self.done(action="select", session=session, index=1, choice=None)["match"])
+        done = self.done(action="select", session=session, index=2, choice={"link": "https://youtu.be/zzzzzzzzzzz?t=5"})
+        self.assertEqual(done["indices"], [0, 2])
+        match = done["match"]
+        self.assertEqual((match["status"], match["confidence"], match["corrected"], match["selected"]),
+                         ("matched", 1.0, True, 0))
+        self.expect_error(action="select", session=session, index=1, choice=0)  # no candidates to pick from yet
+        rows = self.rows(session)
+        self.assertEqual([bool(row["match"]) for row in rows], [True, False, True, False])
+        self.assertEqual(rows[0]["match"], rows[2]["match"])
+        events, _ = self.call(action="match", session=session, network=True)
+        self.assertEqual(sorted(e["index"] for e in events if e["event"] == "match"), [1, 3])
+        self.assertNotIn("Alpha", self.search.calls)
+        _, links = self.export(session, "links")
+        self.assertEqual(links.splitlines()[0::2], ["https://music.youtube.com/watch?v=zzzzzzzzzzz"] * 2)
+
+    def test_correction_in_one_playlist_replaces_stale_match_in_another(self):
+        first = self.load("Alpha", "Beta")["session"]
+        self.done(action="match", session=first, network=True)
+        other = self.root / "other.csv"
+        other.write_text(HEADER + line("Echo") + line("Alpha"))
+        second = self.done(action="import", own=True, source={"kind": "file", "value": str(other)})["session"]
+        self.done(action="match", session=second, network=True)
+        self.done(action="select", session=first, index=0, choice={"link": "https://youtu.be/zzzzzzzzzzz"})
+        self.search.calls.clear()
+        for step in ("show", "import", "match"):
+            if step == "import":
+                done = self.done(action="import", own=True, source={"kind": "file", "value": str(other)})
+                self.assertEqual((done["session"], done["kept"]), (second, 2))
+            elif step == "match":
+                events, _ = self.call(action="match", session=second, network=True)
+                self.assertEqual(events[-1]["matched"], 2)
+            match = self.rows(second)[1]["match"]
+            self.assertEqual((match["candidates"][match["selected"]]["video_id"], match["corrected"], match["confidence"]),
+                             ("zzzzzzzzzzz", True, 1.0), step)
+            self.assertEqual(match["candidates"][1]["video_id"], "aaaaaaaaaa1")  # the automatic match stays listed
+        self.assertEqual(self.search.calls, [])
+        _, links = self.export(second, "links")
+        self.assertEqual(links.splitlines()[1], "https://music.youtube.com/watch?v=zzzzzzzzzzz")
+
+    def test_cleared_correction_is_dropped_in_other_playlists(self):
+        first = self.load("Alpha", "Gamma")["session"]
+        self.done(action="match", session=first, network=True)
+        other = self.root / "other.csv"
+        other.write_text(HEADER + line("Gamma") + line("Alpha") + line("Alpha"))
+        second = self.done(action="import", own=True, source={"kind": "file", "value": str(other)})["session"]
+        for index in (0, 1):
+            self.done(action="select", session=first, index=index, choice={"link": "https://youtu.be/zzzzzzzzzzz"})
+        self.assertEqual([row["match"]["corrected"] for row in self.rows(second)], [True] * 3)
+        for index in (0, 1):
+            cleared = self.done(action="select", session=first, index=index, choice=None)["match"]
+            self.assertEqual((cleared["selected"], cleared["corrected"]), (None, False))
+        self.search.calls.clear()
+        for step in ("show", "import"):
+            if step == "import":
+                self.done(action="import", own=True, source={"kind": "file", "value": str(other)})
+            gamma, alpha, repeat = (row["match"] for row in self.rows(second))
+            # no cached result: nothing selected; cached automatic result: back to it
+            self.assertEqual((gamma["corrected"], gamma["selected"], gamma["status"]), (False, None, "uncertain"), step)
+            self.assertEqual((alpha["corrected"], alpha["selected"], alpha["status"]), (False, 0, "matched"), step)
+            self.assertEqual(alpha["candidates"][0]["video_id"], "aaaaaaaaaa1")
+            self.assertEqual(alpha, repeat)
+        self.assertEqual(self.search.calls, [])
+        _, links = self.export(second, "links")
+        self.assertEqual(links, "https://music.youtube.com/watch?v=aaaaaaaaaa1\n" * 2)
+
+    def test_correction_survives_a_new_import(self):
+        session = self.matched("Gamma", "Beta")
+        self.done(action="select", session=session, index=0, choice={"link": "https://music.youtube.com/watch?v=zzzzzzzzzzz"})
+        self.done(action="select", session=session, index=1, choice=1)
+        picked = self.rows(session)[1]["match"]["candidates"][1]["video_id"]
+        other = self.root / "other.csv"  # a different file is a different session
+        other.write_text(HEADER + line("Beta") + line("Gamma") + line("Echo"))
+        self.search.calls.clear()
+        done = self.done(action="import", own=True, source={"kind": "file", "value": str(other)})
+        self.assertNotEqual(done["session"], session)
+        self.assertEqual((done["added"], done["kept"]), (3, 0))
+        rows = self.rows(done["session"])
+        videos = [row["match"] and row["match"]["candidates"][row["match"]["selected"]]["video_id"] for row in rows]
+        self.assertEqual(videos, [picked, "zzzzzzzzzzz", None])
+        self.assertTrue(rows[0]["match"]["corrected"] and rows[1]["match"]["corrected"])
+        self.assertEqual(self.search.calls, [])
+        self.assertEqual({s["count"] for s in self.done(action="status")["sessions"]}, {2, 3})
+
+
+class ExportTests(TransferCase):
+    def prepared(self):
+        self.csv.write_text(HEADER + line("Beta") + '"=HYPERLINK(""http://x"",""y"")","+Ann;@Bob",1000,\n'
+                            + line("Gamma") + line("Beta") + '"-1+1\tx",\tTabby,61000,' + "Z" * 22 + "\n")
+        session = self.done(action="import", own=True, source={"kind": "file", "value": str(self.csv)})["session"]
+        search = self.search
+
+        def lenient(query):
+            return search(query) if any(name.lower() in query.lower() for name in SONGS) else []
+
+        with mock.patch.object(transfer, "SEARCH", lenient):
+            self.done(action="match", session=session, network=True)
+        return session
+
+    def test_csv_order_repeats_and_formula_cells(self):
+        session = self.prepared()
+        result, text = self.export(session, "csv")
+        self.assertEqual((result["rows"], result["format"]), (5, "csv"))
+        rows = list(csv.reader(io.StringIO(text, newline="")))
+        self.assertEqual(rows[0], list(transfer.COLUMNS))
+        self.assertEqual(rows[0], ["position", "title", "artists", "duration", "spotify_link", "status", "confidence",
+                                   "match_title", "match_artists", "match_link"])
+        body = rows[1:]
+        self.assertEqual([row[0] for row in body], ["1", "2", "3", "4", "5"])
+        self.assertEqual([row[1] for row in body],
+                         ["Beta", "'=HYPERLINK(\"http://x\",\"y\")", "Gamma", "Beta", "'-1+1 x"])
+        self.assertEqual(body[1][2], "'+Ann; @Bob")
+        self.assertEqual(body[0][3:6], ["3:00", "https://open.spotify.com/track/" + "B" * 22, "matched"])
+        self.assertEqual(body[0][9], "https://music.youtube.com/watch?v=bbbbbbbbbb1")
+        self.assertEqual(body[0], body[3][:0] + ["1"] + body[3][1:])
+        self.assertEqual(body[1][4], "")  # no Spotify id, no link
+        self.assertEqual((body[2][5], body[2][7], body[2][8], body[2][9]), ("missing", "", "", ""))
+        self.assertEqual(body[4][3:5], ["1:01", "https://open.spotify.com/track/" + "Z" * 22])
+        for row in body:
+            for cell in row:
+                self.assertNotIn(cell[:1], ("=", "+", "-", "@", "\t", "\r"), row)
+                self.assertFalse(any(ord(char) < 32 for char in cell), row)
+        for word in (str(self.root), "Secret Album", "USABC"):
+            self.assertNotIn(word, text)
+
+    def test_json_and_links_formats(self):
+        session = self.prepared()
+        result, text = self.export(session, "json")
+        data = json.loads(text)
+        self.assertEqual(result["rows"], 5)
+        self.assertEqual([item["position"] for item in data], [1, 2, 3, 4, 5])
+        self.assertEqual([tuple(item) for item in data], [transfer.COLUMNS] * 5)
+        self.assertEqual(data[1]["title"], '=HYPERLINK("http://x","y")')
+        self.assertEqual((data[0]["artists"], data[0]["match_artists"]), (["Bob"], ["Bob"]))
+        self.assertEqual(data[3]["match_link"], "https://music.youtube.com/watch?v=bbbbbbbbbb1")
+        self.assertNotIn(str(self.root), text)
+        result, text = self.export(session, "links", "links.txt")
+        self.assertEqual(text, "https://music.youtube.com/watch?v=bbbbbbbbbb1\n" * 2)
+        self.assertEqual((result["rows"], result["skipped"]), (2, 3))
+
+    def test_direct_export_applies_and_drops_corrections_from_another_playlist(self):
+        first = self.load("Alpha", "Beta")["session"]
+        other = self.root / "other.csv"
+        other.write_text(HEADER + line("Alpha") + line("Echo") + line("Alpha"))
+        second = self.done(action="import", own=True, source={"kind": "file", "value": str(other)})["session"]
+        self.done(action="select", session=first, index=0, choice={"link": "https://youtu.be/zzzzzzzzzzz"})
+        result, text = self.export(second, "links", "corrected.txt")  # no show or match in between
+        self.assertEqual((result["rows"], result["skipped"]), (2, 1))
+        self.assertEqual(text, "https://music.youtube.com/watch?v=zzzzzzzzzzz\n" * 2)
+        _, text = self.export(second, "csv", "corrected.csv")
+        self.assertEqual([row[5] for row in csv.reader(io.StringIO(text))][1:], ["matched", "pending", "matched"])
+        self.done(action="select", session=first, index=0, choice=None)
+        result, text = self.export(second, "links", "cleared.txt")
+        self.assertEqual((result["rows"], result["skipped"], text), (0, 3, ""))
+        self.assertEqual([row["match"] and row["match"]["corrected"] for row in self.rows(second)], [False, None, False])
+        self.assertEqual(self.search.calls, [])
+
+    def test_unmatched_session_exports_pending_rows_and_no_links(self):
+        session = self.load("Alpha", "Beta")["session"]
+        _, text = self.export(session, "csv")
+        self.assertEqual([row[5] for row in csv.reader(io.StringIO(text))][1:], ["pending", "pending"])
+        result, text = self.export(session, "links")
+        self.assertEqual((text, result["rows"], result["skipped"]), ("", 0, 2))
+
+    def test_export_never_overwrites_or_follows_links(self):
+        session = self.load("Alpha")["session"]
+        out = self.root / "out"
+        request = {"action": "export", "session": session, "format": "csv"}
+        _, text = self.export(session, "csv", "a.csv")
+        self.assertEqual(stat.S_IMODE((out / "a.csv").stat().st_mode), 0o600)
+        self.assertEqual([p.name for p in out.iterdir()], ["a.csv"])  # no temporary file left behind
+        self.assertEqual(self.expect_error(dest=str(out / "a.csv"), **request), "File exists")
+        self.assertEqual((out / "a.csv").read_text(), text)
+        target = self.root / "target.txt"
+        target.write_text("keep")
+        (out / "link.csv").symlink_to(target)
+        (out / "dangling.csv").symlink_to(self.root / "nowhere.csv")
+        self.expect_error(dest=str(out / "link.csv"), **request)
+        self.expect_error(dest=str(out / "dangling.csv"), **request)
+        self.assertEqual(target.read_text(), "keep")
+        self.assertFalse((self.root / "nowhere.csv").exists())
+        (self.root / "alias").symlink_to(out, target_is_directory=True)
+        self.assertIn("folder", self.expect_error(dest=str(self.root / "alias" / "b.csv"), **request))
+        (out / "child").mkdir()  # a symbolic link anywhere above the folder is refused too
+        self.assertIn("folder", self.expect_error(dest=str(self.root / "alias" / "child" / "b.csv"), **request))
+        self.assertIn("folder", self.expect_error(dest=str(out / "child" / ".." / ".." / "alias" / "b.csv"), **request))
+        events, code = self.call(lambda: True, dest=str(out / "child" / "c.csv"), **request)
+        self.assertEqual((events, code), ([{"event": "cancelled"}], 0))
+        self.assertEqual(list((out / "child").iterdir()), [])
+        self.assertIn("folder", self.expect_error(dest=str(self.root / "missing" / "b.csv"), **request))
+        self.assertIn("folder", self.expect_error(dest=str(out / "a.csv" / "b.csv"), **request))
+        self.assertIn("absolute", self.expect_error(dest="out/b.csv", **request))
+        self.assertIn("absolute", self.expect_error(dest="b.csv", **request))
+        for name in (".hidden", "-rf", "bad\nname.csv", "x" * 300):
+            self.assertIn("file name", self.expect_error(dest=str(out / name), **request))
+        self.expect_error(dest=str(out) + "/", **request)
+        self.expect_error(dest=str(out / "b.xml"), session=session, action="export", format="xml")
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["a.csv", "child", "dangling.csv", "link.csv"])
+
+
+class ProtocolTests(TransferCase):
+    def test_bad_requests(self):
+        self.assertEqual(self.expect_error(action="download"), "Unknown action")
+        events = []
+        self.assertEqual(transfer.run(["status"], events.append), 1)
+        self.assertEqual(events, [{"event": "error", "error": "Invalid request"}])
+
+    def test_module_stays_metadata_only(self):
+        source = (ROOT / "transfer.py").read_text()
+        for word in ("import jobs", "import batch", "import download", "import engine", "subprocess", "yt_dlp",
+                     "yt-dlp", "enqueue"):
+            self.assertNotIn(word, source)
+
+    def cli(self, payload, script=str(ROOT / "transfer.py")):
+        env = {**os.environ, **self.env, "PYTHONDONTWRITEBYTECODE": "1"}
+        return subprocess.run([sys.executable, script], input=payload, capture_output=True, env=env, timeout=30)
+
+    def test_cli_status_and_error_exit_code(self):
+        session = self.load("Alpha")["session"]
+        result = self.cli(json.dumps({"action": "status"}).encode())
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        lines = result.stdout.decode().splitlines()
+        self.assertEqual(len(lines), 1)
+        status = json.loads(lines[0])
+        self.assertEqual((status["event"], status["credentials"], status["sessions"][0]["id"]), ("done", "none", session))
+        result = self.cli(json.dumps({"action": "show", "session": "f" * 16, "credentials": {"token": SECRET}}).encode())
+        self.assertEqual((result.returncode, result.stderr), (1, b""))
+        self.assertEqual(json.loads(result.stdout)["event"], "error")
+        self.assertNotIn(SECRET.encode(), result.stdout)
+        for payload in (b"not json", b"", b"[1]", b" " * (transfer.LIMIT + 1)):
+            result = self.cli(payload)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stdout.decode().splitlines()[-1])["event"], "error")
+
+    def test_sigterm_during_slow_match_ends_with_cancelled(self):
+        titles = ["Tune" + chr(65 + i) * 3 for i in range(12)]
+        self.csv.write_text("title,artist\n" + "".join(f"{title},Art\n" for title in titles))
+        session = self.done(action="import", own=True, source={"kind": "file", "value": str(self.csv)})["session"]
+        helper = self.root / "slow.py"  # the real CLI with a slow offline search plugged into the hook
+        helper.write_text(textwrap.dedent(f"""
+            import sys, time
+            sys.path.insert(0, {str(ROOT)!r})
+            import transfer
+
+            def search(query):
+                time.sleep(0.3)
+                return []
+
+            transfer.SEARCH = search
+            transfer.SAVE_EVERY = 1
+            sys.exit(transfer.main())
+        """))
+        env = {**os.environ, **self.env, "PYTHONDONTWRITEBYTECODE": "1"}
+        proc = subprocess.Popen([sys.executable, str(helper)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env, text=True)
+        self.addCleanup(proc.kill)
+        proc.stdin.write(json.dumps({"action": "match", "session": session, "network": True}))
+        proc.stdin.close()
+        lines = [proc.stdout.readline()]  # each event is flushed as it happens
+        self.assertEqual(json.loads(lines[0])["event"], "match")
+        proc.send_signal(signal.SIGTERM)
+        lines += proc.stdout.read().splitlines()
+        self.assertEqual(proc.wait(timeout=20), 0, proc.stderr.read())
+        proc.stdout.close()
+        proc.stderr.close()
+        events = [json.loads(item) for item in lines if item.strip()]
+        self.assertEqual(events[-1]["event"], "cancelled")
+        self.assertEqual(events[-1]["session"], session)
+        matched = [e["index"] for e in events if e["event"] == "match"]
+        self.assertLess(len(matched), len(titles))
+        self.assertEqual(events[-1]["done"], len(matched))
+        saved = [row["index"] for row in self.rows(session) if row["match"]]
+        self.assertEqual(sorted(saved), sorted(matched))  # state was saved before the last line
+        asked = []
+        with mock.patch.object(transfer, "SEARCH", lambda query: asked.append(query) or []):
+            done = self.done(action="match", session=session, network=True)
+        self.assertEqual(done["missing"], len(titles))
+        self.assertTrue(asked)
+        self.assertFalse([query for query in asked if any(titles[i] in query for i in saved)])
+
+
+if __name__ == "__main__":
+    unittest.main()

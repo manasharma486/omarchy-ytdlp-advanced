@@ -1,0 +1,284 @@
+{
+ "note": "Synthetic, fictional songs. Extra fields (album, thumbnails) are present on purpose: they must be discarded.",
+ "tracks": {
+  "harbor": {
+   "title": "Glass Harbor",
+   "artists": [
+    "The Paper Lanterns"
+   ],
+   "duration_ms": 201000,
+   "spotify_id": "Zx00000000000000000001"
+  },
+  "harbor_live": {
+   "title": "Glass Harbor - Live at Tidewater Hall",
+   "artists": [
+    "The Paper Lanterns"
+   ],
+   "duration_ms": 215000,
+   "spotify_id": "Zx00000000000000000002"
+  },
+  "kites": {
+   "title": "Seven Kites (feat. Otto Reyes) - 2019 Remaster",
+   "artists": [
+    "Mina Vale",
+    "Otto Reyes"
+   ],
+   "duration_ms": 187500,
+   "spotify_id": "Zx00000000000000000003"
+  },
+  "orchard": {
+   "title": "Órchard Señal",
+   "artists": [
+    "Loomwork"
+   ],
+   "duration_ms": 240000,
+   "spotify_id": ""
+  },
+  "nothing": {
+   "title": "Unfindable Tune",
+   "artists": [
+    "Nobody Known"
+   ],
+   "duration_ms": 100000,
+   "spotify_id": "Zx00000000000000000005"
+  }
+ },
+ "results": {
+  "harbor": [
+   {
+    "resultType": "song",
+    "videoId": "LIVEaaaaaa1",
+    "title": "Glass Harbor (Live at Tidewater Hall)",
+    "artists": [
+     {
+      "name": "The Paper Lanterns",
+      "id": "UC1"
+     }
+    ],
+    "album": {
+     "name": "Tidewater Nights"
+    },
+    "duration": "3:35",
+    "duration_seconds": 215,
+    "videoType": "MUSIC_VIDEO_TYPE_ATV",
+    "thumbnails": [
+     {
+      "url": "https://example.invalid/t.jpg"
+     }
+    ]
+   },
+   {
+    "resultType": "song",
+    "videoId": "COVERaaaaa2",
+    "title": "Glass Harbor",
+    "artists": [
+     {
+      "name": "Karaoke Tribute Crew"
+     }
+    ],
+    "album": {
+     "name": "Covers"
+    },
+    "duration_seconds": 201,
+    "videoType": "MUSIC_VIDEO_TYPE_ATV",
+    "thumbnails": []
+   },
+   {
+    "resultType": "song",
+    "videoId": "STUDIOaaaa4",
+    "title": "Glass Harbor",
+    "artists": [
+     {
+      "name": "The Paper Lanterns"
+     }
+    ],
+    "album": {
+     "name": "Low Tide"
+    },
+    "duration_seconds": 201,
+    "isExplicit": false,
+    "videoType": "MUSIC_VIDEO_TYPE_ATV",
+    "thumbnails": [
+     {
+      "url": "https://example.invalid/s.jpg"
+     }
+    ]
+   },
+   {
+    "resultType": "song",
+    "videoId": "REMIXaaaaa3",
+    "title": "Glass Harbor (Night Remix)",
+    "artists": [
+     {
+      "name": "The Paper Lanterns"
+     }
+    ],
+    "duration_seconds": 203,
+    "videoType": "MUSIC_VIDEO_TYPE_ATV"
+   },
+   {
+    "resultType": "song",
+    "videoId": "STUDIOaaaa4",
+    "title": "Glass Harbor",
+    "artists": [
+     {
+      "name": "The Paper Lanterns"
+     }
+    ],
+    "duration_seconds": 201
+   },
+   {
+    "resultType": "song",
+    "videoId": "SPEDaaaaaa5",
+    "title": "Glass Harbor (sped up + reverb)",
+    "artists": [
+     {
+      "name": "The Paper Lanterns"
+     }
+    ],
+    "duration_seconds": 170
+   },
+   {
+    "resultType": "song",
+    "videoId": "bad id",
+    "title": "Glass Harbor",
+    "artists": [
+     {
+      "name": "The Paper Lanterns"
+     }
+    ],
+    "duration_seconds": 201
+   },
+   {
+    "resultType": "album",
+    "browseId": "MPRE1",
+    "title": "Glass Harbor"
+   },
+   {
+    "resultType": "song",
+    "videoId": "OTHERaaaaa6",
+    "title": "Completely Different Song",
+    "artists": [
+     {
+      "name": "The Paper Lanterns"
+     }
+    ],
+    "duration_seconds": 201
+   }
+  ],
+  "kites": [
+   {
+    "resultType": "song",
+    "videoId": "KITESaaaaa1",
+    "title": "Seven Kites",
+    "artists": [
+     {
+      "name": "Mina Vale"
+     },
+     {
+      "name": "Otto Reyes"
+     }
+    ],
+    "duration_seconds": 188
+   },
+   {
+    "resultType": "song",
+    "videoId": "KITESaaaaa2",
+    "title": "Seven Kites (Instrumental)",
+    "artists": [
+     {
+      "name": "Mina Vale"
+     }
+    ],
+    "duration_seconds": 188
+   }
+  ],
+  "orchard": [
+   {
+    "resultType": "song",
+    "videoId": "ORCHARDaaa1",
+    "title": "ORCHARD SENAL",
+    "artists": [
+     {
+      "name": "loomwork"
+     }
+    ],
+    "duration_seconds": 262
+   }
+  ],
+  "nothing": [],
+  "harbor_deep": [
+   {
+    "resultType": "song",
+    "videoId": "LIVEaaaaaa1",
+    "title": "Glass Harbor (Live at Tidewater Hall)",
+    "artists": [
+     {
+      "name": "The Paper Lanterns",
+      "id": "UC1"
+     }
+    ],
+    "album": {
+     "name": "Tidewater Nights"
+    },
+    "duration": "3:35",
+    "duration_seconds": 215,
+    "videoType": "MUSIC_VIDEO_TYPE_ATV",
+    "thumbnails": [
+     {
+      "url": "https://example.invalid/t.jpg"
+     }
+    ]
+   },
+   {
+    "resultType": "song",
+    "videoId": "REMIXaaaaa3",
+    "title": "Glass Harbor (Night Remix)",
+    "artists": [
+     {
+      "name": "The Paper Lanterns"
+     }
+    ],
+    "duration_seconds": 203,
+    "videoType": "MUSIC_VIDEO_TYPE_ATV"
+   },
+   {
+    "resultType": "song",
+    "videoId": "COVERaaaaa2",
+    "title": "Glass Harbor",
+    "artists": [
+     {
+      "name": "Karaoke Tribute Crew"
+     }
+    ],
+    "album": {
+     "name": "Covers"
+    },
+    "duration_seconds": 201,
+    "videoType": "MUSIC_VIDEO_TYPE_ATV",
+    "thumbnails": []
+   },
+   {
+    "resultType": "song",
+    "videoId": "STUDIOaaaa4",
+    "title": "Glass Harbor",
+    "artists": [
+     {
+      "name": "The Paper Lanterns"
+     }
+    ],
+    "album": {
+     "name": "Low Tide"
+    },
+    "duration_seconds": 201,
+    "isExplicit": false,
+    "videoType": "MUSIC_VIDEO_TYPE_ATV",
+    "thumbnails": [
+     {
+      "url": "https://example.invalid/s.jpg"
+     }
+    ]
+   }
+  ]
+ }
+}

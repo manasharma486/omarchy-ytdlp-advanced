@@ -1,0 +1,556 @@
+"""Spotify Import: playlist metadata in, reviewed YouTube Music links out.
+
+One JSON request on standard input, NDJSON events on standard output. This tool reads
+track titles, artists, durations and Spotify IDs, searches song metadata and writes link
+lists. It never retrieves recordings and never hands anything to the download queue.
+"""
+import csv
+import errno
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sqlite3
+import stat
+import sys
+import tempfile
+import threading
+import time
+
+import spotify
+import ytmusic
+
+LIMIT = 2 * 1024 * 1024
+SESSION_LIMIT = 64 * 1024 * 1024
+VERSION = 1
+SAVE_EVERY = 20       # results
+SAVE_SECONDS = 3.0
+SEARCH = None         # tests and helper scripts may set search(query) -> raw song dicts
+TRACK_FIELDS = ("title", "artists", "duration_ms", "spotify_id")
+CANDIDATE_FIELDS = ("video_id", "title", "artists", "duration_s", "score", "url")
+STATUSES = ("matched", "uncertain", "missing", "error")
+COLUMNS = ("position", "title", "artists", "duration", "spotify_link", "status", "confidence",
+           "match_title", "match_artists", "match_link")
+SESSION_ID = re.compile(r"[0-9a-f]{16}")
+VIDEO_ID = re.compile(r"[0-9A-Za-z_-]{11}")
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+ERRORS = (ValueError, TypeError, AttributeError, KeyError, IndexError, OSError, ImportError,
+          sqlite3.Error, RecursionError)
+
+
+class Cancelled(Exception):
+    def __init__(self, **details):
+        super().__init__("cancelled")
+        self.details = details
+
+
+# ---- state ---------------------------------------------------------------------------
+
+def state_dir():
+    base = os.environ.get("XDG_STATE_HOME", "")
+    root = Path(base) if os.path.isabs(base) else Path.home() / ".local" / "state"
+    path = root / "madn.ytdlp" / "transfer"
+    for folder in (path, path / "matches"):
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(folder, 0o700)
+    return path
+
+
+def text(value, limit=512):
+    return CONTROL.sub(" ", value if isinstance(value, str) else "").strip()[:limit]
+
+
+def number(value, cast=int):
+    try:
+        return max(cast(value), cast(0))
+    except (TypeError, ValueError, OverflowError):
+        return cast(0)
+
+
+def clean_track(track):
+    """Keep the four Track fields and nothing else, whatever the input carried."""
+    artists = track.get("artists")
+    return {"title": text(track.get("title")),
+            "artists": [name for name in map(text, artists if isinstance(artists, list) else []) if name][:32],
+            "duration_ms": number(track.get("duration_ms")),
+            "spotify_id": text(track.get("spotify_id"), 64)}
+
+
+def clean_candidate(item):
+    video = text(item.get("video_id"), 32)
+    artists = item.get("artists")
+    return {"video_id": video, "title": text(item.get("title")),
+            "artists": [name for name in map(text, artists if isinstance(artists, list) else []) if name][:32],
+            "duration_s": number(item.get("duration_s")),
+            "score": round(min(number(item.get("score"), float), 1.0), 4),
+            "url": match_link(video)}
+
+
+def clean_match(match, key):
+    if not isinstance(match, dict):
+        return None
+    candidates = [clean_candidate(item) for item in (match.get("candidates") or [])[:3] if isinstance(item, dict)]
+    candidates = [item for item in candidates if item["url"]]
+    status = match.get("status") if match.get("status") in STATUSES else "missing"
+    selected = match.get("selected")
+    if isinstance(selected, bool) or not isinstance(selected, int) or not 0 <= selected < len(candidates):
+        selected = None
+    result = {"key": key, "status": status, "confidence": round(min(number(match.get("confidence"), float), 1.0), 4),
+              "candidates": candidates, "selected": selected, "corrected": match.get("corrected") is True}
+    if status == "error":
+        result["error"] = text(match.get("error"), 400)
+    return result
+
+
+def match_link(video_id):
+    return f"https://music.youtube.com/watch?v={video_id}" if VIDEO_ID.fullmatch(video_id or "") else ""
+
+
+def session_path(session_id):
+    if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
+        raise ValueError("Unknown session. Import the playlist again.")
+    return state_dir() / f"{session_id}.json"
+
+
+def read_session(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with open(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > SESSION_LIMIT:
+            raise ValueError("Saved playlist is not readable. Import it again.")
+        data = json.loads(source.read())
+    if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+        raise ValueError("Saved playlist is not readable. Import it again.")
+    rows = []
+    for row in data["rows"]:
+        track = clean_track(row["track"])
+        rows.append({"track": track, "match": clean_match(row.get("match"), ytmusic.key(track))})
+    source = data.get("source") if isinstance(data.get("source"), dict) else {}
+    return {"version": VERSION, "id": path.stem, "name": text(data.get("name"), 200),
+            "source": {"kind": text(source.get("kind"), 16), "value": text(source.get("value"), 4096)},
+            "updated": number(data.get("updated")), "rows": rows}
+
+
+def load(request):
+    session = read_session(session_path(request["session"]))
+    if session is None:
+        raise ValueError("Unknown session. Import the playlist again.")
+    return session
+
+
+def save(session):
+    session["updated"] = int(time.time())
+    folder = state_dir()
+    fd, temp = tempfile.mkstemp(dir=folder, prefix=".session-", suffix=".tmp")  # 0600
+    try:
+        with open(fd, "w", encoding="utf-8") as target:
+            json.dump(session, target, ensure_ascii=False, separators=(",", ":"))
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temp, folder / f"{session['id']}.json")
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
+def counts(rows):
+    tally = {"matched": 0, "uncertain": 0, "missing": 0, "errors": 0}
+    for row in rows:
+        if row["match"]:
+            tally["errors" if row["match"]["status"] == "error" else row["match"]["status"]] += 1
+    return tally
+
+
+def chosen(match):
+    """The candidate the user (or a confident automatic match) selected, else None."""
+    if match and match["selected"] is not None and match["status"] in ("matched", "uncertain"):
+        return match["candidates"][match["selected"]]
+    return None
+
+
+def matcher():
+    return ytmusic.Matcher(state_dir() / "matches", search=SEARCH)
+
+
+def choose(current, key, candidate):
+    """The row's match with the user's candidate selected; other candidates stay listed."""
+    candidates = list(current["candidates"]) if current else []
+    videos = [item["video_id"] for item in candidates]
+    if candidate["video_id"] in videos:
+        selected = videos.index(candidate["video_id"])
+    else:
+        candidates, selected = ([candidate] + candidates)[:3], 0
+    return {"key": key, "status": "matched", "confidence": candidates[selected]["score"],
+            "candidates": candidates, "selected": selected, "corrected": True}
+
+
+def unselect(match):
+    """Back to review: candidates stay listed, nothing is selected or exported."""
+    candidates = match["candidates"]
+    return {"key": match["key"], "status": "uncertain" if candidates else "missing",
+            "confidence": candidates[0]["score"] if candidates else 0.0,
+            "candidates": candidates, "selected": None, "corrected": False}
+
+
+def correct(rows):
+    """Bring rows in line with the stored corrections, which win over carried-over and cached
+    matches: apply them, drop a choice whose correction was cleared in another playlist, and
+    give pending repeats the match of their twin. Returns the indexes of the rows that changed."""
+    engine = matcher()
+    store, fixed, twin, changed = engine.store, {}, {}, []
+    for index, row in enumerate(rows):
+        key = ytmusic.key(row["track"])
+        if key not in fixed:
+            found = store.correction(key)
+            fixed[key] = clean_candidate(found) if isinstance(found, dict) else None
+        want, pick = fixed[key], chosen(row["match"])
+        if want and want["url"] and not (pick and pick["video_id"] == want["video_id"] and row["match"]["corrected"]):
+            row["match"] = choose(row["match"], key, want)
+            changed.append(index)
+        elif not want and row["match"] and row["match"]["corrected"]:
+            if key not in twin:  # the cached automatic result if there is one, else no selection
+                auto = clean_match(engine.lookup(row["track"]), key)
+                twin[key] = auto if auto and auto["candidates"] else unselect(row["match"])
+            row["match"] = dict(twin[key])
+            changed.append(index)
+        if row["match"]:
+            twin.setdefault(key, row["match"])
+    for index, row in enumerate(rows):
+        key = ytmusic.key(row["track"])
+        if row["match"] is None and key in twin:
+            row["match"] = dict(twin[key])
+            changed.append(index)
+    return sorted(changed)
+
+
+def reconcile(session):
+    """correct() for a saved session, kept on disk. Every action that reads a session starts here."""
+    changed = correct(session["rows"])
+    if changed:
+        save(session)
+    return changed
+
+
+# ---- actions -------------------------------------------------------------------------
+
+def status(request, emit, cancelled):
+    sessions = []
+    for path in state_dir().glob("*.json"):
+        try:
+            session = read_session(session_path(path.stem))
+        except ERRORS:
+            continue
+        sessions.append({"id": session["id"], "name": session["name"], "count": len(session["rows"]),
+                         "matched": counts(session["rows"])["matched"], "updated": session["updated"]})
+    sessions.sort(key=lambda item: item["updated"], reverse=True)
+    credentials = spotify.credentials_from_env()
+    kind = "token" if credentials.get("token") else "client" if credentials.get("client_id") else "none"
+    return {"ytmusicapi": bool(ytmusic.available()), "credentials": kind, "sessions": sessions}
+
+
+def import_(request, emit, cancelled):
+    if request.get("own") is not True:
+        raise ValueError("Confirm that this is your own playlist before importing")
+    source = request["source"]
+    kind, value = source["kind"], source["value"]
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Enter a Spotify link or choose an exported file")
+    if kind == "url":
+        if request.get("network") is not True:
+            raise ValueError("Network access is not enabled. Allow it to read the playlist from Spotify, "
+                             "or import an exported CSV or JSON file offline instead.")
+        try:
+            data = spotify.fetch(value.strip(), request.get("credentials") or None, cancelled,
+                                 lambda done, total: emit({"event": "progress", "done": done, "total": total}))
+        except getattr(spotify, "Cancelled", ()):
+            raise Cancelled() from None
+        identity = f"{data['kind']}:{data['id']}"
+        value = f"https://open.spotify.com/{data['kind']}/{data['id']}"  # no share tokens or query strings
+    elif kind == "file":
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError("Use an absolute path")
+        data = spotify.read_file(path)  # does not follow a link in the last component
+        path = path.resolve()            # stable identity across edits of the same file
+        identity, value = f"file:{path}", str(path)
+    else:
+        raise ValueError("Unknown source")
+    tracks = [clean_track(track) for track in data["tracks"] if isinstance(track, dict)]
+    tracks = [track for track in tracks if track["title"]]
+    if not tracks:  # a failed or empty read never replaces a saved playlist
+        raise ValueError("No tracks found. The saved playlist was left unchanged.")
+    session_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
+    previous = read_session(session_path(session_id))
+    old = {}
+    for row in previous["rows"] if previous else []:
+        old.setdefault(ytmusic.key(row["track"]), row["match"])
+    lookup, found, rows, kept = matcher().lookup, {}, [], 0
+    for track in tracks:
+        key = ytmusic.key(track)
+        if key in old:
+            kept += 1
+        match = old.get(key)
+        if match is None:
+            if key not in found:  # corrections and cache only, never the network
+                found[key] = clean_match(lookup(track), key)
+            match = found[key]
+        rows.append({"track": track, "match": dict(match) if match else None})
+    correct(rows)  # a correction made in any playlist applies here too
+    session = {"version": VERSION, "id": session_id, "name": text(data.get("name"), 200) or "Playlist",
+               "source": {"kind": kind, "value": value}, "updated": 0, "rows": rows}
+    if cancelled():  # commit only a complete read that was not cancelled
+        raise Cancelled()
+    save(session)
+    return {"session": session_id, "name": session["name"], "count": len(rows),
+            "added": len(rows) - kept, "kept": kept}
+
+
+def show(request, emit, cancelled):
+    session = load(request)
+    reconcile(session)
+    return {"session": session["id"], "name": session["name"],
+            "rows": [{"index": index, "track": row["track"], "match": row["match"]}
+                     for index, row in enumerate(session["rows"])]}
+
+
+def match(request, emit, cancelled):
+    session = load(request)
+    if request.get("network") is not True:
+        raise ValueError("Network access is not enabled. Allow it to search YouTube Music.")
+    retry = request.get("retry") is True
+    rows = session["rows"]
+    keys = [ytmusic.key(row["track"]) for row in rows]
+    for index in reconcile(session):  # corrections from other playlists, repeats left pending by an interruption
+        emit({"event": "match", "index": index, "match": rows[index]["match"]})
+    known = {}
+    for key, row in zip(keys, rows):
+        if row["match"] and not (retry and row["match"]["status"] in ("missing", "error")):
+            known.setdefault(key, row["match"])
+    pending = {index for index, key in enumerate(keys) if key not in known}
+    total, lock, saved = len(pending), threading.Lock(), [0, time.monotonic()]
+
+    def on_result(index, result):
+        with lock:
+            if index not in pending:
+                return
+            pending.discard(index)
+            rows[index]["match"] = clean_match(result, keys[index])
+            emit({"event": "match", "index": index, "match": rows[index]["match"]})
+            emit({"event": "progress", "done": total - len(pending), "total": total})
+            saved[0] += 1
+            if saved[0] >= SAVE_EVERY or time.monotonic() - saved[1] >= SAVE_SECONDS:
+                save(session)
+                saved[:] = [0, time.monotonic()]
+
+    try:
+        if pending:
+            matcher().match([row["track"] for row in rows], on_result, cancelled, known=known, retry=retry)
+    finally:
+        with lock:
+            save(session)  # an interrupted or failed run resumes from here
+    if cancelled():
+        raise Cancelled(session=session["id"], done=total - len(pending), total=total, **counts(rows))
+    return counts(rows)
+
+
+def select(request, emit, cancelled):
+    session = load(request)
+    reconcile(session)
+    rows, index, choice = session["rows"], request["index"], request["choice"]
+    if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(rows):
+        raise ValueError("Unknown row")
+    key = ytmusic.key(rows[index]["track"])
+    current = rows[index]["match"]
+    candidates = current["candidates"] if current else []
+    if choice is None:  # back to review: nothing selected, nothing exported for these rows
+        updated = current and unselect(current)
+    elif isinstance(choice, dict):
+        picked = clean_candidate(ytmusic.parse_link(choice["link"]))
+        if not picked["url"]:
+            raise ValueError("Paste a YouTube Music or YouTube watch link")
+        updated = choose(current, key, picked)
+    elif isinstance(choice, int) and not isinstance(choice, bool) and 0 <= choice < len(candidates):
+        updated = choose(current, key, candidates[choice])
+    else:
+        raise ValueError("Choose one of the listed candidates, paste a link or clear the selection")
+    ytmusic.Store(state_dir() / "matches").set_correction(
+        key, updated["candidates"][updated["selected"]] if choice is not None else None)
+    indices = [at for at, row in enumerate(rows) if ytmusic.key(row["track"]) == key]
+    for at in indices:
+        rows[at]["match"] = updated and dict(updated)
+    save(session)
+    return {"index": index, "match": rows[index]["match"], "indices": indices}
+
+
+def neutral(value):
+    """One CSV cell that a spreadsheet will not evaluate as a formula."""
+    raw = str(value)
+    cell = CONTROL.sub(" ", raw).strip()
+    return "'" + cell if raw[:1] in ("=", "+", "-", "@", "\t", "\r") or cell[:1] in ("=", "+", "-", "@") else cell
+
+
+def records(rows):
+    for position, row in enumerate(rows, 1):
+        track, found = row["track"], row["match"]
+        pick = chosen(found)
+        seconds = track["duration_ms"] // 1000
+        yield {"position": position, "title": track["title"], "artists": track["artists"],
+               "duration": f"{seconds // 60}:{seconds % 60:02d}", "spotify_link": spotify.link(track["spotify_id"]),
+               "status": found["status"] if found else "pending",
+               "confidence": found["confidence"] if found else 0.0,
+               "match_title": pick["title"] if pick else "", "match_artists": pick["artists"] if pick else [],
+               "match_link": match_link(pick["video_id"]) if pick else ""}
+
+
+def open_folder(folder):
+    """Directory descriptor reached from / without following a symbolic link anywhere."""
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in filter(None, folder.split("/")):
+            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = below
+    except OSError:
+        os.close(fd)
+        raise ValueError("Choose an existing folder without symbolic links in its path") from None
+    return fd
+
+
+def write(fd, body):
+    with open(fd, "wb") as target:
+        target.write(body.encode("utf-8"))
+        target.flush()
+        os.fsync(target.fileno())
+
+
+def export(request, emit, cancelled):
+    session = load(request)
+    reconcile(session)  # the same view of corrections as show and match
+    form, dest = request["format"], request["dest"]
+    if form not in ("csv", "json", "links"):
+        raise ValueError("Choose CSV, JSON or links")
+    if not isinstance(dest, str) or not os.path.isabs(dest) or "\0" in dest:
+        raise ValueError("Use an absolute path")
+    folder, name = os.path.split(os.path.normpath(dest))
+    if not name or name.startswith((".", "-")) or len(name.encode()) > 255 or CONTROL.search(name):
+        raise ValueError("Choose a plain file name")
+    data = list(records(session["rows"]))
+    skipped = 0
+    if form == "json":
+        body = json.dumps(data, ensure_ascii=False, indent=1) + "\n"
+    elif form == "links":
+        links = [item["match_link"] for item in data if item["match_link"]]
+        skipped = len(data) - len(links)
+        data, body = links, "".join(link + "\n" for link in links)
+    else:
+        out = io.StringIO(newline="")
+        writer = csv.writer(out, lineterminator="\r\n")
+        writer.writerow(COLUMNS)
+        for item in data:
+            item = dict(item, artists="; ".join(item["artists"]), match_artists="; ".join(item["match_artists"]),
+                        confidence=f"{item['confidence']:.2f}")
+            writer.writerow([neutral(item[column]) for column in COLUMNS])
+        body = out.getvalue()
+    if cancelled():
+        raise Cancelled()
+    parent = open_folder(folder)
+    temp = f".transfer-{os.urandom(6).hex()}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        try:
+            write(os.open(temp, flags, 0o600, dir_fd=parent), body)
+            os.link(temp, name, src_dir_fd=parent, dst_dir_fd=parent)  # publishes without overwriting
+        except FileExistsError:
+            raise ValueError("File exists") from None
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+                raise
+            try:  # filesystem without hard links: exclusive create is still never an overwrite
+                write(os.open(name, flags, 0o600, dir_fd=parent), body)
+            except FileExistsError:
+                raise ValueError("File exists") from None
+        finally:
+            try:
+                os.unlink(temp, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+    return {"path": os.path.join(folder, name), "format": form, "rows": len(data), "skipped": skipped}
+
+
+ACTIONS = {"status": status, "import": import_, "show": show, "match": match, "select": select, "export": export}
+
+
+# ---- protocol ------------------------------------------------------------------------
+
+def secrets(value):
+    if isinstance(value, dict):
+        return [item for child in value.values() for item in secrets(child)]
+    if isinstance(value, list):
+        return [item for child in value for item in secrets(child)]
+    return [value] if isinstance(value, str) and len(value) >= 4 else []
+
+
+def scrub(message, request):
+    """Error text without credential values from the request or the environment."""
+    hidden = secrets(request.get("credentials")) if isinstance(request, dict) else []
+    hidden += [os.environ.get(name, "") for name in
+               ("SPOTIFY_ACCESS_TOKEN", "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET")]
+    for secret in sorted(filter(None, hidden), key=len, reverse=True):
+        message = message.replace(secret, "***")
+    return CONTROL.sub(" ", message)[:400]
+
+
+def run(request, emit, cancelled=lambda: False):
+    """Handle one request. Events go to emit; returns the process exit code."""
+    try:
+        if not isinstance(request, dict):
+            raise ValueError("Invalid request")
+        action = ACTIONS.get(request.get("action"))
+        if not action:
+            raise ValueError("Unknown action")
+        emit({"event": "done", **action(request, emit, cancelled)})
+        return 0
+    except Cancelled as stop:
+        emit({"event": "cancelled", **stop.details})
+        return 0
+    except KeyError as exc:
+        emit({"event": "error", "error": scrub(f"Missing field: {exc.args[0] if exc.args else ''}", request)})
+    except ERRORS as exc:
+        emit({"event": "error", "error": scrub(str(exc) or type(exc).__name__, request)})
+    return 1
+
+
+def main():
+    stop = threading.Event()
+    for name in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(name, lambda *_: stop.set())
+    lock = threading.Lock()
+
+    def emit(event):
+        with lock:
+            sys.stdout.write(json.dumps(event, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    request = None
+    try:
+        raw = sys.stdin.buffer.read(LIMIT + 1)
+        if len(raw) > LIMIT:
+            raise ValueError("Request too large")
+        request = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        emit({"event": "error", "error": scrub(str(exc) if "large" in str(exc) else "Invalid request", None)})
+        return 1
+    return run(request, emit, stop.is_set)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

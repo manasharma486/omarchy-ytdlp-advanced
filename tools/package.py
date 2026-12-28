@@ -19,8 +19,15 @@ def main():
     if not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or (sys.argv[1:] and sys.argv[1:] != [tag]):
         sys.exit("Manifest version must match tag")
     names = git("ls-tree", "-r", "--name-only", "HEAD").decode().splitlines()
+    # Marketplace discovery counts manifests both at root and one directory below.
+    manifests = [path for path in names if re.fullmatch(r"(?:[^/]+/)?manifest\.json", path, re.I)]
+    if manifests != ["manifest.json"]:
+        sys.exit(f"Expected only the Omarchy manifest in the Git tree, found {manifests}")
     required = {"manifest.json", "omarchy/Panel.qml", "omarchy/i18n/en.json", "LICENSE",
-                "main.py", "jobs.py", "extras.py", "engine.py", "download.py", "captions.py", "preview.png", "README.md"}
+                "main.py", "jobs.py", "extras.py", "engine.py", "download.py", "captions.py", "preview.png", "README.md",
+                "browser/extension.json", "browser/host.py", "archive.py", "transfer.py",
+                "spotify.py", "ytmusic.py", "omarchy/Spotify.qml", "omarchy/Archive.qml",
+                "SPOTIFY.md", "ZIP.md"}
     if not required.issubset(names):
         sys.exit("Incomplete source tree")
     readme = git("show", "HEAD:README.md").decode()
