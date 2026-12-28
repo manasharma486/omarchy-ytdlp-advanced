@@ -287,8 +287,9 @@ class QueueCLI(unittest.TestCase):
         live = self.add("live", live=True, wait_for_video=60)
         second_live = self.add("second-live", live=True, wait_for_video=60)
         self.wait_job(live, "running", 42.5)
+        self.wait_job(second_live, "running", 42.5)
         self.assertEqual({j["id"]: j["status"] for j in self.cli("list")}, {
-            regular: "running", waiting: "queued", live: "running", second_live: "queued",
+            regular: "running", waiting: "queued", live: "running", second_live: "running",
         })
         (self.home / "live").touch()
         self.wait_job(live, "completed")

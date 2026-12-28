@@ -153,5 +153,7 @@
   "advanced.update": "Update",
   "advanced.install": "Install",
   "aggregate": "Total  %1 MiB/s",
-  "searchHistory": "Search title, link, path or status"
+  "searchHistory": "Search title, link, path or status",
+  "reconnectOn": "Retry interrupted recordings · On",
+  "reconnectOff": "Retry interrupted recordings · Off"
 }

@@ -12,6 +12,7 @@ ColumnLayout {
   property var rules: []
   property var service: null
   property string kind: "schedule"
+  property bool reconnect: false
   signal failure(string message)
   signal submitted()
   spacing: Style.space(8)
@@ -27,6 +28,7 @@ ColumnLayout {
     if (when.text.trim()) args.push("--at", when.text.trim())
     if (kind === "record" && duration.enabled && duration.text) args.push("--duration", duration.text)
     if (kind === "subscribe") args.push("--minutes", minutes.text || "360", "--limit", limit.text || "10")
+    if (kind === "record" && reconnect) args.push("--reconnect", "3")
     if (network.text.trim()) args.push("--network", network.text.trim())
     edit.run(args)
   }
@@ -121,6 +123,12 @@ ColumnLayout {
       text: strings.t(automation.service?.installed ? "disableTimer" : "enableTimer")
       onClicked: edit.run(["timer", automation.service.installed ? "remove" : "install"])
     }
+  }
+  Action {
+    visible: automation.kind === "record"
+    selected: automation.reconnect
+    text: strings.t(automation.reconnect ? "reconnectOn" : "reconnectOff")
+    onClicked: automation.reconnect = !automation.reconnect
   }
   PanelSeparator { Layout.fillWidth: true }
   Repeater {

@@ -51,7 +51,7 @@ python3 extras.py record "$STREAM_URL" --at 2027-02-01T19:00 --duration 3600 --r
 python3 extras.py record "$STREAM_URL" --options '{"live_from_start":true}'
 ```
 
-Without `--at`, the job enters the queue immediately. yt-dlp polls supported upcoming streams every 60 seconds by default. Recordings use a separate worker slot with a one-hour startup deadline. A duration requests a media time range via FFmpeg, which depends on the stream and can differ from wall-clock time. Without a duration the worker records until the stream ends or the job is cancelled. Recording from the beginning is experimental and limited to supported providers.
+Without `--at`, the job enters the queue immediately. yt-dlp polls supported upcoming streams every 60 seconds by default. Recordings use four separate worker slots with a one-hour startup deadline. A duration requests a media time range via FFmpeg, which depends on the stream and can differ from wall-clock time. Without a duration the worker records until the stream ends or the job is cancelled. Recording from the beginning is experimental and limited to supported providers.
 
 The optional `--reconnect` setting lets the timer retry a failed recording up to ten times. Recovery depends on what the source still serves. A retry can have gaps or start a new range. Timed retries use the remaining wall-clock duration from the first attempt. Cancellation and successful completion stop retries. Use `python3 main.py cancel JOB_ID` to stop a waiting or active job.
 

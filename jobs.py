@@ -13,6 +13,7 @@ import uuid
 import warnings
 from contextlib import closing
 
+BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 TERMINAL = ("completed", "failed", "cancelled")
 SOURCES = {
     "pause": ("queued", "running"), "resume": ("paused",),
@@ -153,6 +154,8 @@ def _identity(pid):
 
 
 def _signal(job, sig):
+    if job.get("boot") != BOOT:
+        return
     pid = job.get("pid")
     if type(pid) is int and pid > 1 and job.get("start_ticks") and _identity(pid) == job["start_ticks"]:
         try:
@@ -193,7 +196,7 @@ class Download:
         self.proc = subprocess.Popen([exe, *args], start_new_session=True,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT)
-        job.update(pid=self.proc.pid, start_ticks=_identity(self.proc.pid))
+        job.update(boot=BOOT, pid=self.proc.pid, start_ticks=_identity(self.proc.pid))
         os.set_blocking(self.proc.stdout.fileno(), False)
 
     def _line(self, line):
@@ -305,6 +308,8 @@ def _stop(child):
 
 
 def _recover(job):
+    if job.get("boot") != BOOT:
+        return
     _signal(job, signal.SIGKILL)
     leader = job.get("pid")
     if type(leader) is not int or leader <= 1 or not job.get("start_ticks"):
@@ -378,7 +383,7 @@ def _worker(db, lock):
                         live = bool(job["options"].get("live"))
                         used = sum(bool(c.job["options"].get("live")) == live
                                    for c in (*active.values(), *started.values()))
-                        if used >= (1 if live else limit):
+                        if used >= (4 if live else limit):
                             continue
                         try:
                             started[key] = Download(job)
