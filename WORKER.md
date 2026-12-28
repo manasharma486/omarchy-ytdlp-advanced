@@ -1,0 +1,28 @@
+# Queue controls and access checks
+
+The worker keeps existing jobs compatible. Each of these options defaults to off. You can also add a job from the plugin folder.
+
+~~~sh
+python3 main.py add "$URL" --options '{"speed":"fast","auto_recover":true,"inhibit_sleep":true,"completion":"notify"}'
+python3 main.py inspect "$URL" --options '{}'
+python3 main.py move "$JOB_ID" 0
+~~~
+
+## When a transfer stalls
+
+Enable `auto_recover` to give a single video or audio job one extra attempt after 90 seconds without progress or disk writes. The worker adds the configured maximum sleep interval to this timeout to allow for pauses between video and audio streams. It can also switch after a reported read timeout or connection reset during transfer. It monitors the transfer phase, so it will not interrupt extraction, postprocessing, playlists, scheduled streams, clips or subtitle-only jobs. The detector is an estimate. Sparse downloader progress and filesystems that do not report write counts can cause a slow transfer to look stalled.
+
+The worker stops the stalled process group, waits five seconds, then tries alternate settings. During this wait you can pause or cancel. Direct HTTP(S) jobs can switch from native downloading to aria2c if installed. Signed-in jobs and jobs with explicit chunk or throttling settings stay on the native path. Jobs already using aria2c and segmented streams fall back to conservative native settings. The retry uses one concurrent fragment, up to two aria2c connections and up to three internal yt-dlp retries. A second stall ends the job. Explicit access failures are never a reason to retry. Manual Retry resets the recovery allowance.
+
+Each downloader uses a separate hidden temporary folder under the destination to keep sparse aria2c files apart from native partials. Switching can require downloading from the beginning. Interrupted partials may remain in `.madn-<job-id>-aria2` or `.madn-<job-id>-native` after a switch. On successful recovery the worker removes abandoned partials from the previous downloader’s own scratch folder. Check the queue before removing other partial files.
+
+## Desktop actions
+
+- `inhibit_sleep` asks systemd-logind to block sleep while the worker runs that job. The request ends on completion, cancellation, pause or worker exit. It cannot override system policy. If the inhibitor is unavailable the download continues.
+- `completion` accepts `none`, `notify` or `folder`. A successful job with a reported file can send a generic desktop notification or reveal its containing directory under the chosen destination. Folder requests are coalesced once per destination while the queue drains. A missing desktop session can prevent either action. No command strings or downloaded files are executed.
+
+## Inspection and ordering
+
+Inspection reports `access` from the first item's availability and `drm` when the extractor flags protected streams. A result may contain both protected and available formats. Protected formats are omitted from the picker. Recognizable membership, premium, private, login and DRM errors are classified on failed jobs as well. Results depend on extractor metadata and wording. An unknown result gives no assurance of access. Only use media you are permitted to download.
+
+Drag within queued items to change their order. The CLI accepts `up`, `down` or the new zero-based position among queued items. Other statuses keep their positions. If the job has started or a position is out of range the move is rejected.

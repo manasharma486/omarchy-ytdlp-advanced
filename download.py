@@ -59,7 +59,7 @@ class Options(dict):
 
 _BOOLEAN = frozenset("""
 playlist live_from_start live reverse playlist_reverse normalize write_subs embed_subs
-embed_metadata embed_thumbnail embed_chapters split_chapters
+embed_metadata embed_thumbnail embed_chapters split_chapters auto_recover inhibit_sleep
 """.split())
 _NUMBER = frozenset("""
 quality fps fragments audio_bitrate retries connections min_duration max_duration
@@ -71,7 +71,7 @@ playlist_items section codec container rate archive
 format_id audio_language max_filesize cookies_file chunk_size throttled_rate
 sponsorblock organize dynamic_range filename overwrite
 dateafter datebefore title_contains proxy referer
-user_agent headers
+user_agent headers completion
 """.split())
 
 
@@ -86,6 +86,7 @@ def _validate(o):
             _text(value, key, 4096)
     for key, choices in {
         "engine": "system stable nightly master pinned custom",
+        "completion": "none notify folder",
         "audio_format": "keep mp3 m4a aac opus flac wav vorbis alac",
         "sub_format": "srt vtt ass lrc best", "sub_source": "both manual auto",
         "codec": "auto best av1 av01 vp9 vp09 h264 avc h265 hevc",

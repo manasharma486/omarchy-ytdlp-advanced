@@ -22,6 +22,9 @@ ColumnLayout {
   property var result: null
   property var freeBytes: null
   property var report: null
+  property var plan: null
+  onVisibleChanged: if (!visible) plan = null
+  onPageChanged: plan = null
   property var engines: ({})
   property string channel: "nightly"
   property var check: null
@@ -35,11 +38,13 @@ ColumnLayout {
   onFromFileChanged: allowAuth = false
   function trKey(key) { return catalog.t("tools." + key) }
   function amount(n) { return Commons.I18n.formatNumber(n / 1073741824, 1) }
-  function run(action) {
+  function run(action, packageName) {
     if (busy) return
     const payload = action === "preview" || action === "enqueue" ? JSON.parse(input) : {}
     payload.action = action
     if (action === "enqueue") payload.signature = result?.signature
+    if (action === "plan") { plan = null; payload.package = packageName }
+    if (action === "install") { payload.package = plan.package; plan = null }
     if (action === "disk") payload.dest = options.dest
     helper.context = input
     helper.payload = JSON.stringify(payload)
@@ -61,6 +66,15 @@ ColumnLayout {
         try { data = JSON.parse(text) }
         catch (e) { root.failure(root.trKey("invalid")); return }
         if (data.error) { root.failure(data.error); return }
+        if (helper.operation === "plan") {
+          if (root.visible && root.page === "doctor") root.plan = data
+          return
+        }
+        if (helper.operation === "install") {
+          root.plan = null
+          Qt.callLater(() => root.run("doctor"))
+          return
+        }
         if (helper.operation === "doctor") { root.report = data; return }
         if (helper.operation === "enqueue") root.submitted()
         if (root.input !== helper.context) return
@@ -211,13 +225,31 @@ ColumnLayout {
       text: ["yt-dlp " + (root.report?.engines.system.version || "—"),
         "EJS " + (root.report?.engines.system.ejs || "—"), root.report?.engines.system.javascript || ""].join("  ·  ")
     }
+    ColumnLayout {
+      Layout.fillWidth: true
+      visible: !!root.plan
+      Label { text: root.trKey("packagePrompt").arg(root.plan?.package || ""); wrapMode: Text.Wrap }
+      Label { text: root.plan?.packages || ""; wrapMode: Text.WrapAnywhere }
+      Label { text: root.plan?.command || ""; wrapMode: Text.WrapAnywhere; opacity: 0.75 }
+      RowLayout {
+        Action { text: root.trKey("authorize"); enabled: !root.busy; onClicked: root.run("install") }
+        Action { text: root.catalog.t("cancel"); enabled: !root.busy; onClicked: root.plan = null }
+      }
+    }
     Repeater {
       model: root.report?.packages || []
       delegate: RowLayout {
+        id: programRow
         required property var modelData
         Layout.fillWidth: true
         Label { text: modelData.program }
         Label { text: root.trKey(modelData.found ? "found" : "missing") }
+        Action {
+          text: root.catalog.t("advanced.install")
+          visible: !programRow.modelData.found
+          enabled: !root.busy
+          onClicked: root.run("plan", programRow.modelData.package)
+        }
       }
     }
   }

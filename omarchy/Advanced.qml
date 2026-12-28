@@ -314,6 +314,21 @@ ColumnLayout {
       color: Commons.Color.urgent
     }
     PanelSeparator { Layout.columnSpan: 2; Layout.fillWidth: true; foreground: advanced.foreground }
+    Flag { key: "auto_recover" }
+    Flag { key: "inhibit_sleep" }
+    Hint { text: advanced.trOption("recoveryHint") }
+    Choice {
+      key: "completion"
+      Layout.columnSpan: 2
+      fallback: "none"
+      options: [advanced.choice("none", "noAction"), advanced.choice("notify"),
+                advanced.choice("folder", "openFolder")]
+    }
+    Hint {
+      visible: advanced.options.completion === "folder"
+      text: advanced.trOption("openFolderHint")
+    }
+    PanelSeparator { Layout.columnSpan: 2; Layout.fillWidth: true; foreground: advanced.foreground }
     Field { key: "fragments"; numeric: true; hint: "1–16" }
     Field { key: "rate"; hint: "5M" }
     Field { key: "retries"; hint: "0–100 / infinite" }

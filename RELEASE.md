@@ -1,5 +1,9 @@
-## v3.5.1 · Studio fixes
+## v4.0.0 · Site presets, recovery and queue controls
 
-The Studio selector now uses the correct output format when changing modes. Opening a completed job picks a suitable tool and respects unsaved captions. The panel yields focus while the file picker is visible. Keyboard users can tab out of the multiline batch field.
+Use Preferences to apply transfer and media choices by exact hostname, import or export portable presets, and review completion rates and daily totals. Drag waiting jobs to reorder them. Inspect links for access restrictions before adding them.
 
-Use this patch in place of v3.5.0. All v3.5 features remain available, including the subtitle editor, offline speech tools, batch preview and advanced request options.
+Enable stall recovery, sleep prevention or completion actions individually. The default clipboard behavior has changed. Use Paste or enable Watch clipboard for links in Preferences. Clipboard monitoring never starts a download.
+
+Tools now previews missing Arch packages before prompting for administrator authorization. The panel includes full English, German, French, Hindi, Mexican Spanish and Brazilian Portuguese label catalogs. Studio includes the v3.5.1 fixes.
+
+Access information depends on the source. Protected formats remain unavailable. Recovery can restart transfers, and changing downloaders does not guarantee better speed. Downloads use the existing queue and settings.

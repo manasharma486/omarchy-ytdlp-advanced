@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -14,6 +16,8 @@ import warnings
 from contextlib import closing
 
 BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+STALL_SECONDS = 90
+BACKOFF_SECONDS = 5
 TERMINAL = ("completed", "failed", "cancelled")
 SOURCES = {
     "pause": ("queued", "running"), "resume": ("paused",),
@@ -27,6 +31,7 @@ REPORT = [
     "%(progress.speed|0)s]",
     "--progress-template", "postprocess:MADN_PROCESSING:",
     "--print", "before_dl:MADN_TITLE:%(title)j",
+    "--print", "before_dl:MADN_PROTOCOL:%(protocol)j",
     "--print", "before_dl:MADN_ITEM:[%(playlist_index|0)j,%(playlist_count,n_entries|0)j]",
     "--print", "after_move:MADN_PATH:%(filepath)j",
 ]
@@ -79,7 +84,8 @@ def _status(job, status):
 
 def _reset(job):
     _status(job, "queued")
-    job.update(progress=0, paths=[], path="", error="", message="", bytes=0, item=0, count=0, finished=0)
+    job.update(access="unknown", drm=False, recovery="", recovery_at=0, progress=0,
+               paths=[], path="", error="", message="", bytes=0, item=0, count=0, finished=0)
 
 
 def _command(db, command, url=None, options=None, job_id=None, direction=None):
@@ -119,14 +125,20 @@ def _command(db, command, url=None, options=None, job_id=None, direction=None):
     if command == "remove":
         db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
     elif command == "move":
-        if direction not in ("up", "down"):
-            raise ValueError("Choose up or down")
         queue = [(pos, j["id"]) for pos, j in rows if j["status"] == "queued"]
         i = next(i for i, (_, key) in enumerate(queue) if key == job_id)
-        k = i + (1 if direction == "down" else -1)
-        if 0 <= k < len(queue):
-            db.executemany("UPDATE jobs SET pos=? WHERE id=?",
-                           [(queue[k][0], job_id), (queue[i][0], queue[k][1])])
+        if direction in ("up", "down"):
+            k = max(0, min(len(queue) - 1, i + (1 if direction == "down" else -1)))
+        elif re.fullmatch(r"[0-9]{1,9}", str(direction)) and int(direction) < len(queue):
+            k = int(direction)
+        else:
+            raise ValueError("Choose up, down or an existing queued index")
+        # Rotate only queued positions. Running and paused jobs keep their slots.
+        start, last = sorted((i, k))
+        positions, ids = zip(*queue[start:last + 1])
+        ordered = list(ids)
+        ordered.insert(k - start, ordered.pop(i - start))
+        db.executemany("UPDATE jobs SET pos=? WHERE id=?", zip(positions, ordered))
     else:
         if job["status"] == "running":
             # Stop promptly even if the worker crashed just before this request.
@@ -171,13 +183,151 @@ def _number(value):
         return 0
 
 
+def access_error(message):
+    """Classify explicit diagnostics only. A bare HTTP failure is ambiguous."""
+    access = "unknown"
+    # Ignore quoted URLs, path-shaped text and filenames in filesystem errors.
+    message = re.sub(r"https?://\S+|\S+\.(?:mp4|webm|mkv|m4a|mp3|wav|srt|vtt)\b", "[file]", message, flags=re.I)
+    for label, pattern in (
+        ("drm", r"(?<!not )\b(?:drm[- ]protect(?:ed|ion)|protected (?:by|with) drm)\b"),
+        ("premium", r"\bpremium(?:[- ]only| subscription| members?| required)\b"),
+        ("members", r"\b(?:members?[- ]only|join this channel|channel members|membership required|subscribers?[- ]only)\b"),
+        ("private", r"\bprivate (?:video|account|playlist|post)(?=$|[.,:!])|\b(?:video|account|playlist|post) is private\b"),
+        ("login", r"\b(?:sign[- ]?in|log[- ]?in|requires authentication|authentication required)\b"),
+    ):
+        if re.search(pattern, message.strip(), re.I):
+            access = label
+            break
+    return {"access": access, "drm": access == "drm"}
+
+
+def _desktop_action(job, revealed):
+    """Run at most once, only after the completion transaction committed."""
+    if job["status"] != "completed" or not job.get("path"):
+        return
+    action = job["options"].get("completion")
+    if action == "notify":
+        args = ["notify-send", "Omarchy Downloads", "Download complete"]
+    elif action == "folder":
+        folder = Path(job["path"]).resolve().parent
+        dest = Path(job["options"].get("dest") or Path.home() / "Downloads").resolve()
+        if not folder.is_relative_to(dest) or not folder.is_dir() or dest in revealed:
+            return
+        revealed.add(dest)
+        args = ["xdg-open", str(folder)]
+    else:
+        return
+    subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def _inhibit():
+    # The inhibitor and its child exit on pipe EOF, even if the worker crashes.
+    return subprocess.Popen(["systemd-inhibit", "--what=sleep", "--mode=block",
+                             "--who=Omarchy Downloads", "--why=Active download", "/usr/bin/cat"],
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+class Stalled(Exception):
+    pass
+
+
+def _writes(pid):
+    """aria2c does not reliably emit yt-dlp progress. Check actual write activity."""
+    try:
+        children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+        total = 0
+        for child in [pid, *children[:16]]:
+            for line in Path(f"/proc/{child}/io").read_text().splitlines():
+                if line.startswith("write_bytes:"):
+                    total += int(line.split()[1])
+        return total
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _scratch_key(info):
+    return [info.st_dev, info.st_ino]
+
+
+def _clear_abandoned(job, group):
+    """Only remove temporary data from this job's previously created folder."""
+    if (not re.fullmatch(r"[0-9a-f]{32}", job["id"]) or group not in ("aria2", "native")
+            or job.get("status") != "completed" or not job.get("path")):
+        return
+    dest = Path(job["options"].get("dest") or Path.home() / "Downloads")
+    previous = dest / f".madn-{job['id']}-{group}"
+    expected = job.get("scratch_identity", {}).get(group)
+    try:
+        rootfd = os.open(previous, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        root = os.fstat(rootfd)
+        if (expected != _scratch_key(root) or root.st_uid != os.getuid() or root.st_mode & 0o077
+                or Path(job["path"]).resolve().is_relative_to(previous.resolve())):
+            return
+        for _, dirs, files, fd in os.fwalk(".", topdown=False, dir_fd=rootfd, follow_symlinks=False):
+            for name in files:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if (info.st_dev == root.st_dev and info.st_uid == root.st_uid and stat.S_ISREG(info.st_mode)
+                        and re.search(r"\.(?:part(?:-Frag\d+)?|aria2|ytdl|f[\w.-]+\."
+                                      r"(?:mp4|m4[av]|webm|mkv|mka|mov|ts|opus|ogg|aac|mp3|flac|wav))$", name, re.I)):
+                    os.unlink(name, dir_fd=fd)
+            for name in dirs:
+                try:
+                    os.rmdir(name, dir_fd=fd)
+                except OSError:
+                    pass
+        if _scratch_key(previous.lstat()) == expected:
+            previous.rmdir()
+    except (OSError, RuntimeError):
+        pass
+    finally:
+        os.close(rootfd)
+
+
 class Download:
     def __init__(self, job):
         from download import build_args
         from engine import resolve
 
         options = job["options"]
+        self.recoverable = (options.get("auto_recover") and
+                            options.get("mode", "video") in ("audio", "video", "video-only")
+                            and not any(options.get(k) for k in ("live", "live_from_start", "playlist",
+                                                                 "duration", "section", "wait_for_video")))
+        if self.recoverable and job.get("recovery"):
+            options = dict(options, speed=job["recovery"], fragments=1, connections=2, retries=3)
         args = build_args(job["url"], options)
+        self.sleep_max = (int(args[args.index("--max-sleep-interval")+1])
+                          if "--max-sleep-interval" in args else 0)
+        self.external = "http,https:aria2c" in args
+        if self.recoverable:
+            # Never append a native stream to sparse out-of-order aria2 ranges.
+            dest = Path(options.get("dest") or Path.home() / "Downloads")
+            if not re.fullmatch(r"[0-9a-f]{32}", job["id"]):
+                raise ValueError("Invalid transfer id")
+            group = "aria2" if self.external else "native"
+            self.scratch = dest / (".madn-" + job["id"] + "-" + group)
+            owned = job.setdefault("scratch_identity", {})
+            try:
+                self.scratch.mkdir(mode=0o700, parents=True)
+            except FileExistsError:
+                pass
+            else:
+                owned[group] = _scratch_key(self.scratch.lstat())
+            info = self.scratch.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                    or _scratch_key(info) != owned.get(group)):
+                raise ValueError("Invalid transfer folder")
+            args[-2:-2] = ["--paths", "temp:" + str(self.scratch)]
+        self.last_change = time.monotonic()
+        self.sampled = self.last_change
+        self.writes = None
+        self.protocol = ""
+        self.inhibitor = None
         exe = resolve(options.get("engine", "system"))
         self.mode = options.get("mode", "video")
         args[-2:-2] = REPORT
@@ -198,6 +348,55 @@ class Download:
                                      stderr=subprocess.STDOUT)
         job.update(boot=BOOT, pid=self.proc.pid, start_ticks=_identity(self.proc.pid))
         os.set_blocking(self.proc.stdout.fileno(), False)
+        if options.get("inhibit_sleep"):
+            try:
+                self.inhibitor = _inhibit()
+            except OSError:
+                job["message"] = "Sleep inhibition unavailable"
+
+    def release(self):
+        if self.inhibitor:
+            self.inhibitor.stdin.close()
+            try:
+                self.inhibitor.wait(timeout=.3)
+            except subprocess.TimeoutExpired:
+                self.inhibitor.terminate()
+            self.inhibitor = None
+        if self.recoverable:
+            try:
+                self.scratch.rmdir()  # Keep partial files while this job can still resume.
+            except OSError:
+                pass
+
+            if self.job.get("recovery"):
+                _clear_abandoned(self.job, "native" if self.external else "aria2")
+
+    def watchdog(self):
+        job = self.job
+        if not self.recoverable or job["phase"] != "downloading":
+            return
+        now = time.monotonic()
+        if now - self.sampled >= 2:
+            self.sampled = now
+            writes = _writes(self.proc.pid)
+            if writes is not None and self.writes is not None and writes > self.writes:
+                self.last_change = now
+            self.writes = writes
+        # yt-dlp can sleep before each stream in a video plus audio pair.
+        if now - self.last_change < STALL_SECONDS + self.sleep_max:
+            return
+        if self.error and access_error(self.error)["access"] != "unknown":
+            raise ValueError(self.error)
+        if job.get("recovery"):
+            raise ValueError("Transfer stalled after recovery. Check the connection and retry.")
+        self.switch()
+
+    def switch(self):
+        job = self.job
+        alternate = (not self.external and self.protocol in ("http", "https") and shutil.which("aria2c")
+                     and not any(job["options"].get(k) for k in ("browser", "cookies_file",
+                                                                  "chunk_size", "throttled_rate")))
+        raise Stalled("auto" if alternate else "recovery")
 
     def _line(self, line):
         job = self.job
@@ -216,11 +415,16 @@ class Download:
         if key == "MADN_PROGRESS" and isinstance(value, list) and len(value) >= 3:
             pct, speed, eta, size, bps = (value + [0, 0])[:5]
             match = re.search(r"[0-9]+(?:\.[0-9]+)?", str(pct))
+            if _number(size) != job.get("bytes"):
+                self.last_change = time.monotonic()
             job.update(phase="downloading", speed=str(speed or "").strip(), eta=str(eta or "").strip(),
                        progress=min(100, float(match[0])) if match else 0,
                        bytes=_number(size), speed_bps=_number(bps))
         elif key == "MADN_TITLE" and isinstance(value, str):
             job.update(title=value, phase="downloading")
+            self.last_change = time.monotonic()
+        elif key == "MADN_PROTOCOL" and isinstance(value, str):
+            self.protocol = value
         elif key == "MADN_ITEM" and isinstance(value, list) and len(value) == 2:
             job.update(item=_number(value[0]), count=_number(value[1]))
         elif key == "MADN_PATH" and isinstance(value, str):
@@ -235,6 +439,10 @@ class Download:
 
     def tick(self, cancelled):
         job = self.job
+        if self.inhibitor and self.inhibitor.poll() is not None:
+            job["message"] = "Sleep inhibition unavailable"
+            self.inhibitor.stdin.close()
+            self.inhibitor = None
         if cancelled:
             if self.stopping is None:
                 _signal(job, signal.SIGTERM)
@@ -265,6 +473,8 @@ class Download:
         else:
             return False
         if code is None:
+            if not cancelled:
+                self.watchdog()
             return False
         self.proc.stdout.close()
         if self.buffer:
@@ -274,6 +484,10 @@ class Download:
         # yt-dlp uses exit 101 when --max-downloads deliberately stops a playlist.
         reached_limit = code == 101 and job["options"].get("max_downloads") and job["path"]
         if code and not reached_limit:
+            if (self.recoverable and not job.get("recovery") and job["phase"] == "downloading"
+                    and access_error(self.error)["access"] == "unknown"
+                    and re.search(r"read timed out|read timeout|connection reset by peer", self.error, re.I)):
+                self.switch()
             raise ValueError(self.error or f"yt-dlp exited with status {code}")
         if job["options"].get("archive") and not job["path"] and not job["title"]:
             job["message"] = "No new items (archived or filtered)"
@@ -288,6 +502,8 @@ class Download:
             if not job["path"] or not Path(job["path"]).is_file():
                 raise ValueError(f"No matching {self.mode} found")
         _status(job, "completed")
+        if job.get("recovery") and job["message"].startswith("Stalled transfer."):
+            job["message"] = "Transfer recovered."
         job.update(progress=100)
         return True
 
@@ -334,6 +550,7 @@ def _worker(db, lock):
     if not _claim(lock):
         return {"started": False}
     active, finished = {}, {}
+    revealed = set()
     last_flush, delay = 0, .1
     try:
         while True:
@@ -346,18 +563,28 @@ def _worker(db, lock):
                     cancelled = rows.get(key, {}).get("status") != "running"
                     try:
                         done = child.tick(cancelled)
+                    except Stalled as stalled:
+                        _stop(child)
+                        _status(job, "queued")
+                        job.update(recovery=str(stalled), progress=0, bytes=0,
+                                   recovery_at=time.time() + BACKOFF_SECONDS,
+                                   message="Stalled transfer. Retrying with alternate settings.")
+                        done = True
                     except Exception as exc:
                         _stop(child)
                         _status(job, "failed")
                         job["error"] = str(exc)
+                        job.update(access_error(job["error"]))
                         done = True
                     if done:
+                        child.release()
                         del active[key]
                         job.pop("pid", None)
                         job.pop("start_ticks", None)
                         if not cancelled:
                             finished[key] = job
 
+                committed = []
                 flush = time.monotonic() - last_flush >= .5
                 with db:
                     db.execute("BEGIN IMMEDIATE")
@@ -367,6 +594,7 @@ def _worker(db, lock):
                         if job["status"] == "running":
                             if key in finished:
                                 _save(db, finished[key])
+                                committed.append(finished[key])
                             elif key in active:
                                 if flush and active[key].job != job:
                                     _save(db, active[key].job)
@@ -378,7 +606,7 @@ def _worker(db, lock):
                                 job.pop("start_ticks", None)
                                 _save(db, job)
                             continue
-                        if key in active:
+                        if key in active or job.get("recovery_at", 0) > time.time():
                             continue
                         live = bool(job["options"].get("live"))
                         used = sum(bool(c.job["options"].get("live")) == live
@@ -395,6 +623,11 @@ def _worker(db, lock):
                         _prune(db)
                 active.update(started)
                 finished.clear()
+                for result in committed:
+                    try:
+                        _desktop_action(result, revealed)
+                    except (OSError, ValueError, RuntimeError):
+                        pass  # A missing desktop service must not undo a completed job.
                 if flush:
                     last_flush = time.monotonic()
                 delay = .1
@@ -410,11 +643,13 @@ def _worker(db, lock):
                 for child in started.values():
                     if child.job["id"] not in active:
                         _stop(child)
+                        child.release()
                 delay = min(2, delay * 2)
             time.sleep(delay)
     finally:
         for child in active.values():
             _stop(child)
+            child.release()
 
 
 def dispatch(command, **kwargs):

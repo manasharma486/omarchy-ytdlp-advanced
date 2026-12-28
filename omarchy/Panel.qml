@@ -20,10 +20,21 @@ Ui.Panel {
   readonly property color fg: Commons.Color.popups.text
   property string defaultDest: home + "/Downloads"
   readonly property var defaults: ({mode: "video", quality: "best", audio_format: "keep", dest: defaultDest})
-  readonly property var options: baseOptions
-  // Keep the user's explicit choices separate from per-link overrides.
+  property var sitePatch: ({})
+  readonly property var options: compatible(Object.assign({}, baseOptions, sitePatch))
+  property bool watchClipboard: false
+  property bool reordering: false
+  readonly property var queued: pending.filter(j => j.status === "queued")
+  property string access: ""
+  property bool drm: false
+  readonly property bool protectedOnly: drm && formats.length === 0
   property var baseOptions: defaults
-  readonly property bool canSubmit: !!link && !advanced.validationError
+  property bool lookupFailed: false
+  readonly property bool resolving: preferences.resolving || preferences.link !== link
+    || (!!preferences.selectedHost && !preferences.loaded && !lookupFailed)
+  readonly property bool ready: !resolving && !advanced.validationError
+  readonly property bool inspectingCurrent: inspection.running && inspection.requestedLink === link
+  readonly property bool canSubmit: !!link && ready && !(media && protectedOnly) && !inspectingCurrent
   readonly property bool showDownload: page !== "studio" && page !== "tools"
   readonly property var privateKeys: ["proxy", "headers", "cookies_file", "referer", "user_agent"]
 
@@ -75,19 +86,31 @@ Ui.Panel {
       audio_format: setting("audio_format", setting("audioFormat", "keep")), dest: setting("dest", "")
     }))
     if (!next.dest) next.dest = defaults.dest
-    baseOptions = compatible(savedOptions(next))
+    const restored = savedOptions(next)
+    for (const key of privateKeys || [])
+      if (baseOptions && key in baseOptions) restored[key] = baseOptions[key]
+    baseOptions = compatible(restored)
   }
 
   function change(key, value) {
     const saved = Object.assign({}, baseOptions)
     if (value === undefined) delete saved[key]
     else saved[key] = value
+    const conflict = key === "codec" && value && !compatible({codec: value, container: options.container}).codec
+    if (conflict) delete saved.container
     baseOptions = compatible(saved)
+    if (conflict || key in sitePatch) {
+      const patch = Object.assign({}, sitePatch)
+      if (conflict) delete patch.container
+      delete patch[key]
+      sitePatch = patch
+    }
     if (["mode", "quality", "audio_language"].includes(key)) formatId = ""
     if (!privateKeys.includes(key)) persist.restart()
   }
 
   function refresh() {
+    if (reordering) return
     if (!listing.running) listing.run(["list"])
     else reload.restart()
   }
@@ -98,19 +121,19 @@ Ui.Panel {
   }
 
   function submit(inspect) {
-    if (!canSubmit || (inspect ? inspection.running : actions.running)) return
+    if (inspect ? (!link || !ready || inspection.running) : (!canSubmit || actions.running)) return
     folder.commit()
     failure = ""
-    if (inspect) inspection.run(["inspect", link, "--options", JSON.stringify(options)])
+    if (inspect) inspection.probe(link, options)
     else invoke(["add", link, "--options", JSON.stringify(submission)])
   }
 
-  function paste(guarded) {
-    clipboard.guarded = guarded
+  function paste() {
     if (!clipboard.running) clipboard.running = true
   }
 
   function choosePreset(name) {
+    sitePatch = {}
     advanced.clearHeaderDraft()
     presetName.text = name
     formatId = ""
@@ -118,37 +141,54 @@ Ui.Panel {
     persist.restart()
   }
 
-  onLinkChanged: { formats = []; formatId = ""; inspectedTitle = "" }
+  onLinkChanged: {
+    formats = []
+    formatId = ""
+    inspectedTitle = ""
+    access = ""
+    drm = false
+    failure = ""
+  }
   onSettingsChanged: {
+    if (!persist.running) watchClipboard = setting("watchClipboard", false) === true
     if (!persist.running && JSON.stringify(settings?.downloadOptions) !== JSON.stringify(savedOptions(baseOptions)))
       restore()
   }
   onOpenedChanged: {
     if (opened) {
       refresh()
-      paste(true)
       config.run(["settings"])
       presetCommand.run(["presets"])
       if (page === "automation") automation.refresh()
       if (page === "history") statistics.run(["stats"])
     } else {
+      reordering = false
       confirmClear = false
       folder.commit()
     }
   }
   onPageChanged: {
+    reordering = false
     confirmClear = false
     scroll.contentY = 0
     if (page === "automation") automation.refresh()
     if (page === "history") statistics.run(["stats"])
   }
-  Component.onCompleted: { restore(); refresh(); config.run(["default-dest"]) }
+  Component.onCompleted: {
+    restore()
+    watchClipboard = setting("watchClipboard", false) === true
+    refresh()
+    config.run(["default-dest"])
+  }
 
   Timer {
     id: persist
     interval: 500
     onTriggered: {
-      const entry = Object.assign({}, root.settings, {downloadOptions: root.savedOptions(root.baseOptions)})
+      const entry = Object.assign({}, root.settings, {
+        downloadOptions: root.savedOptions(root.baseOptions),
+        watchClipboard: root.watchClipboard
+      })
       if (root.bar?.shell?.updateEntryInline) root.bar.shell.updateEntryInline(root.moduleName, entry)
     }
   }
@@ -162,7 +202,7 @@ Ui.Panel {
   JsonCommand {
     id: listing
     onSuccess: function(result) {
-      if (!Array.isArray(result)) return
+      if (root.reordering || !Array.isArray(result)) return
       const count = root.history.length
       root.jobs = result
       root.samples = root.running.length ? root.samples.slice(-39).concat([root.rate]) : []
@@ -188,6 +228,7 @@ Ui.Panel {
     id: actions
     onSuccess: function(result) {
       if (request[0] === "add") {
+        monitor.ignore(request[1])
         if (root.link === request[1]) urlField.clear()
         root.page = "queue"
         scroll.contentY = 0
@@ -197,15 +238,35 @@ Ui.Panel {
     }
     onFailure: message => root.failure = message
   }
-  JsonCommand {
+  // Inspection failures also carry structured access information.
+  Process {
     id: inspection
-    onSuccess: function(result) {
-      if (root.link !== request[1]) return
-      root.inspectedTitle = result.title
-      root.formats = result.formats
-      root.formatId = ""
+    property string requestedLink
+    function probe(url, values) {
+      requestedLink = url
+      const script = decodeURIComponent(String(Qt.resolvedUrl("../main.py")).slice(7))
+      command = ["python3", script, "inspect", url, "--options", JSON.stringify(values)]
+      running = true
     }
-    onFailure: message => root.failure = message
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (root.link !== inspection.requestedLink) return
+        let data
+        try {
+          data = JSON.parse(text)
+        } catch (e) {
+          root.failure = strings.t("invalidResponse").arg("main.py")
+          return
+        }
+        root.inspectedTitle = data.title || ""
+        root.formats = Array.isArray(data.formats) ? data.formats : []
+        root.formatId = ""
+        root.access = data.access || "unknown"
+        root.drm = data.drm === true || root.access === "drm"
+        root.failure = data.error || ""
+      }
+    }
   }
   JsonCommand {
     id: presetCommand
@@ -222,17 +283,22 @@ Ui.Panel {
     onSuccess: result => root.stats = result
     onFailure: message => root.failure = message
   }
+  ClipboardMonitor {
+    id: monitor
+    enabled: root.watchClipboard
+    onDetected: function(link) {
+      if (!urlField.text && !(root.opened && urlField.activeFocus)) urlField.text = link
+    }
+  }
   Process {
     id: clipboard
-    property bool guarded: true
     command: ["wl-paste", "--no-newline", "--type", "text"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         const link = text.trim()
-        if (clipboard.guarded && root.link) return
         if (link.length <= 8192 && /^https?:\/\/\S+$/i.test(link)) urlField.text = link
-        else if (!clipboard.guarded) root.failure = strings.t("noLink")
+        else root.failure = strings.t("noLink")
       }
     }
   }
@@ -297,14 +363,16 @@ Ui.Panel {
       Ui.PanelSeparator { Layout.fillWidth: true; foreground: root.fg }
       GridLayout {
         Layout.fillWidth: true
-        columns: 3
+        columns: 4
         uniformCellWidths: true
         rowSpacing: Style.space(3)
         Repeater {
-          model: ["queue", "history", "advanced", "automation", "studio", "tools"]
+          model: ["queue", "history", "advanced", "automation", "studio", "tools", "preferences"]
           delegate: Action {
             required property string modelData
             Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            Layout.columnSpan: modelData === "preferences" ? 2 : 1
             selected: root.page === modelData
             text: strings.t(modelData) + (modelData === "queue" && root.pending.length ? "  " + root.pending.length : "")
             onClicked: root.page = modelData
@@ -345,10 +413,10 @@ Ui.Panel {
             placeholderText: strings.t("link")
             onAccepted: root.submit(false)
           }
-          Action { text: strings.t("paste"); onClicked: root.paste(false) }
+          Action { text: strings.t("paste"); onClicked: root.paste() }
           Action {
             text: strings.t(inspection.running ? "inspecting" : "inspect")
-            enabled: root.canSubmit && !inspection.running
+            enabled: !!root.link && root.ready && !inspection.running
             onClicked: root.submit(true)
           }
           Action {
@@ -388,6 +456,22 @@ Ui.Panel {
             options: [{value: "", label: strings.t("defaults")}].concat(Object.keys(root.presets).sort())
             onChanged: value => root.choosePreset(value)
           }
+        }
+        Label {
+          visible: root.showDownload && (root.resolving || Object.keys(root.sitePatch).length > 0)
+          text: strings.t(root.resolving ? "applyingSite" : "siteApplied")
+          opacity: 0.8
+        }
+        Label {
+          visible: root.showDownload && !!root.access
+          text: {
+            if (!root.drm) return strings.t("access." + (root.access || "unknown"))
+            const parts = [strings.t("access.drm")]
+            if (!["drm", "unknown"].includes(root.access)) parts.push(strings.t("access." + root.access))
+            parts.push(strings.t(root.protectedOnly ? "access.noFormats" : "access.mixed"))
+            return parts.join("  ·  ")
+          }
+          wrapMode: Text.Wrap
         }
         Label { visible: root.showDownload && !!root.inspectedTitle; text: root.inspectedTitle; font.bold: true }
         Picker {
@@ -491,6 +575,12 @@ Ui.Panel {
             Layout.fillWidth: true
             job: rows.items[index] || ({status: "queued"})
             catalog: strings
+            queueIndex: root.queued.findIndex(j => j.id === job.id)
+            onReorderStarted: root.reordering = true
+            onReorderEnded: {
+              root.reordering = false
+              if (!actions.running) root.refresh()
+            }
             onAction: args => root.invoke(args)
             onStudioRequested: function(path) {
               studio.openFile(path)
@@ -508,11 +598,11 @@ Ui.Panel {
           Layout.fillWidth: true
           Ui.TextField { id: presetName; Layout.fillWidth: true; maximumLength: 64; placeholderText: strings.t("presetName") }
           Action {
-            enabled: !!presetName.text.trim() && !advanced.validationError
+            enabled: !!presetName.text.trim() && root.ready
             text: strings.t("save")
             onClicked: {
               folder.commit()
-              presetCommand.run(["save", presetName.text.trim(), "--options", JSON.stringify(root.savedOptions(root.options))])
+              presetCommand.run(["save", presetName.text.trim(), "--options", JSON.stringify(root.savedOptions(root.baseOptions))])
             }
           }
           Action {
@@ -535,6 +625,48 @@ Ui.Panel {
           foreground: root.fg
           onChanged: (key, value) => root.change(key, value)
         }
+        ColumnLayout {
+          visible: root.opened && root.page === "preferences"
+          Layout.fillWidth: true
+          Ui.Toggle {
+            Layout.fillWidth: true
+            foreground: root.fg
+            label: strings.t("monitorClipboard")
+            checked: root.watchClipboard
+            onClicked: {
+              root.watchClipboard = !root.watchClipboard
+              persist.restart()
+            }
+          }
+          Label {
+            text: strings.t("monitorHint")
+            opacity: 0.8
+            wrapMode: Text.Wrap
+          }
+          Ui.PanelSeparator { Layout.fillWidth: true; foreground: root.fg }
+          Preferences {
+            id: preferences
+            Layout.fillWidth: true
+            catalog: strings
+            link: root.link
+            options: root.options
+            // Use this binding's change signal so lookup sees the new host
+            // synchronously even when its cache is already populated.
+            onLinkChanged: {
+              root.lookupFailed = false
+              preferences.lookup(root.link)
+            }
+            onFailure: function(message) {
+              root.lookupFailed = true
+              root.failure = message
+            }
+            onApplyOptions: function(values) {
+              root.sitePatch = values
+              root.formatId = ""
+            }
+            onPresetsChanged: presetCommand.run(["presets"])
+          }
+        }
         Studio {
           id: studio
           Layout.fillWidth: true
@@ -547,7 +679,7 @@ Ui.Panel {
           visible: root.opened && root.page === "tools"
           catalog: strings
           options: root.options
-          enabled: !advanced.validationError
+          enabled: root.ready
           onFailure: message => root.failure = message
           onSubmitted: root.refresh()
         }

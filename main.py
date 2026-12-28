@@ -26,7 +26,7 @@ def parse_args():
         action = commands.add_parser(name)
         action.add_argument("job_id")
         if name == "move":
-            action.add_argument("direction", choices=("up", "down"))
+            action.add_argument("direction", help="up, down or zero-based queued index")
     for name in ("add", "inspect", "settings"):
         action = commands.add_parser(name, allow_abbrev=False)
         if name != "settings":
@@ -106,9 +106,15 @@ def inspect(url, options):
     data = probe([engine.resolve(options.get("engine", "system")), *flags])
     if data.get("entries") is not None:
         data = next((entry for entry in data["entries"] if entry), {})
+    availability = data.get("availability")
+    access = {"subscriber_only": "members", "needs_auth": "login", "premium_only": "premium",
+              "public": "public", "private": "private", "unlisted": "unlisted"}.get(availability, "unknown")
+    # yt-dlp sets _has_drm when it filtered encrypted formats during extraction.
+    drm = (data.get("_has_drm") is True or data.get("has_drm") is True or
+           any(f.get("has_drm") is True for f in data.get("formats") or []))
     formats = []
     for item in reversed(data.get("formats") or []):
-        if not item.get("format_id") or item.get("has_drm") or item.get("ext") == "mhtml":
+        if not item.get("format_id") or item.get("has_drm") is True or item.get("ext") == "mhtml":
             continue
         height = item.get("height")
         resolution = item.get("resolution") or (f"{height}p" if height else "audio only")
@@ -124,8 +130,15 @@ def inspect(url, options):
         if len(formats) == 500:
             break
     if not formats:
+        if drm:
+            raise ValueError("DRM protected. No accessible media formats. Use the official player.")
+        if access in ("private", "login", "premium", "members"):
+            label = {"members": "Members-only", "private": "Private video",
+                     "login": "Login required", "premium": "Premium only"}[access]
+            raise ValueError(f"{label}. No accessible formats in this session.")
         raise ValueError("No downloadable formats found")
-    return {"title": str(data.get("title") or "")[:512], "formats": formats}
+    return {"title": str(data.get("title") or "")[:512], "formats": formats,
+            "access": access, "drm": drm, "mixed_drm": drm and bool(formats)}
 
 
 def default_dest():
@@ -171,7 +184,12 @@ def run(command, **kwargs):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(run(**parse_args()), allow_nan=False))
+        args = parse_args()
+        print(json.dumps(run(**args), allow_nan=False))
     except Exception as error:
-        print(json.dumps({"error": str(error) or type(error).__name__}))
+        reply = {"error": str(error) or type(error).__name__}
+        if "args" in globals() and args["command"] == "inspect":
+            from jobs import access_error
+            reply.update(access_error(reply["error"]))
+        print(json.dumps(reply))
         sys.exit(1)

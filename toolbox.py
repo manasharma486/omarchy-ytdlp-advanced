@@ -53,10 +53,41 @@ def read_batch(data):
     return result
 
 
+def package_command(package):
+    if package not in DEPENDENCIES.values():
+        raise ValueError("Choose a known dependency")
+    return ["/usr/bin/pkexec", "/usr/bin/pacman", "-S", "--needed", "--noconfirm", "--", package]
+
+
+def preview_package(package):
+    command = package_command(package)
+    result = subprocess.run(["/usr/bin/pacman", "-Sp", "--needed", "--print-format", "%n %v", "--", package],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    if result.returncode or not result.stdout.strip():
+        raise ValueError(result.stderr.strip()[-400:] or "No new packages to install. Check your PATH.")
+    return {"package": package, "command": " ".join(command), "packages": result.stdout.strip()[:4096]}
+
+
+def install_package(package):
+    # Never elevate the plugin or a user-specified path. Only pacman receives privileges.
+    command = package_command(package)
+    proc = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE, timeout=900)
+    if proc.returncode:
+        if proc.returncode in (126, 127):
+            raise ValueError("Installation cancelled or not authorized")
+        raise ValueError(proc.stderr.decode("utf-8", "replace").strip()[-400:] or "Package installation failed")
+    return {"installed": package}
+
+
 def run(data):
     action = data["action"]
     if action in ("preview", "enqueue"):
         return read_batch(data)
+    if action == "plan":
+        return preview_package(data["package"])
+    if action == "install":
+        return install_package(data["package"])
     if action == "disk":
         return batch.disk(data.get("dest"))
     if action == "doctor":

@@ -4,6 +4,16 @@
 
 Add media, subtitles or text transcripts to a persistent download queue from the Omarchy bar. The widget uses the shell theme and a Python worker that keeps running when the panel closes.
 
+## New in v4
+
+- **Queue** lets you drag the grip on a waiting item to another waiting position. Up and down controls remain available.
+- **Advanced → Transfer** offers one recovery attempt when a single media transfer stalls, optional sleep inhibition and a choice of completion notification or folder reveal. [Queue and access checks](WORKER.md)
+- **Inspect** shows membership, login and DRM hints when the extractor supplies evidence. These labels are best-effort. The picker excludes confirmed protected formats.
+- **Preferences** stores exact-host rules for media and speed, previews portable settings before importing, and charts the last 7, 30 or 90 days of retained history. The queue keeps up to 200 finished jobs. [Site rules and portable settings](PREFERENCES.md)
+- **Watch clipboard for links** is off by default. The watcher skips selections flagged sensitive and fills an empty field without submitting it. With monitoring off, use Paste. An unwatched clipboard is no longer read when opening the panel.
+- **Tools → Diagnostics** lets you request an Arch package for a missing executable. Choose Install to preview affected packages and the exact command. Continue to authorization invokes PolicyKit for a system-wide transaction. The panel asks for confirmation before pacman runs with its own prompts disabled. The plugin never asks for a password. No packages install on startup or when checking availability.
+- The panel follows Omarchy's language setting. English, German, French, Hindi, Mexican Spanish and Brazilian Portuguese have complete widget catalogs. Other languages use English fallback. Tool diagnostics and source-provided text may remain in the original language.
+
 ## Install
 
 Use Omarchy with Quickshell plugins, Python 3.11+, current yt-dlp, FFmpeg and wl-clipboard. Deno or Node helps with YouTube extraction. Install aria2 for optional multi-connection transfers. The plugin uses no third-party Python packages.
@@ -28,7 +38,7 @@ The original widget has a separate ID, settings and queue. To hide this widget, 
 
 ## First download
 
-1. Copy a link you have permission to download. Open the download icon in the bar. The panel fills an empty link field from the clipboard.
+1. Copy a link you have permission to download. Open the download icon in the bar. Choose Paste, or enable clipboard monitoring in Preferences.
 2. Choose video, video only, audio, subtitles, transcript, thumbnail or metadata. Inspect a link to pick a specific format. For subtitles, choose languages and source under Advanced.
 3. Select a destination and add the job. Pause keeps partial data where supported. Resume requeues the job. History shows the last 200 terminal jobs. Clearing history leaves media on disk.
 
@@ -81,7 +91,7 @@ Based on [Alexander Zeitler’s Omarchy yt-dlp plugin](https://github.com/AlexZe
 
 The optional [Chromium companion](browser/README.md) sends current pages, right-clicked links or selected tabs through native messaging. It requires a separate setup step. The queue is anonymous by default.
 
-For speech without supplied subtitles, use a local whisper.cpp model and the whisper-cli executable. On Arch the package is whisper-cpp. Provide a multilingual model for translation to English. A model is not included. Speech recognition is approximate, so review its output. These commands operate on local files in the terminal.
+For speech without supplied subtitles, use a local whisper.cpp model and the whisper-cli executable. On Arch the package is whisper-cpp. Provide a multilingual model for translation to English. A model is not included. Speech recognition is approximate, so review its output. You can also run the same operations from Studio.
 
 ~~~sh
 python3 captions.py lecture.mp4 --model /path/to/ggml-base.bin --language auto -o lecture.srt

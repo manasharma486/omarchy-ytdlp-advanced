@@ -52,3 +52,16 @@ class Tools(unittest.TestCase):
         with patch("engine.doctor", return_value={}):
             doctor = toolbox.run({"action":"doctor"})
         self.assertTrue(any(row["package"] == "aria2" for row in doctor["packages"]))
+
+    def test_fixed_package_allowlist(self):
+        with patch("subprocess.run") as run:
+            with self.assertRaises(ValueError):
+                toolbox.run({"action":"install", "package":"--help"})
+            run.assert_not_called()
+            run.return_value.returncode = 0
+            toolbox.run({"action":"install", "package":"aria2"})
+            self.assertEqual(run.call_args.args[0],
+                             ["/usr/bin/pkexec", "/usr/bin/pacman", "-S", "--needed", "--noconfirm", "--", "aria2"])
+            run.return_value.returncode = 126
+            with self.assertRaisesRegex(ValueError, "cancelled"):
+                toolbox.run({"action":"install", "package":"deno"})
