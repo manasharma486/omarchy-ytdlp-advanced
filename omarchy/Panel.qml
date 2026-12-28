@@ -20,7 +20,19 @@ Ui.Panel {
   readonly property color fg: Commons.Color.popups.text
   property string defaultDest: home + "/Downloads"
   readonly property var defaults: ({mode: "video", quality: "best", audio_format: "keep", dest: defaultDest})
-  property var options: defaults
+  readonly property var options: baseOptions
+  // Keep the user's explicit choices separate from per-link overrides.
+  property var baseOptions: defaults
+  readonly property bool canSubmit: !!link && !advanced.validationError
+  readonly property bool showDownload: page !== "studio" && page !== "tools"
+  readonly property var privateKeys: ["proxy", "headers", "cookies_file", "referer", "user_agent"]
+
+  function savedOptions(values) {
+    const safe = Object.assign({}, values)
+    for (const key of privateKeys) delete safe[key]
+    return safe
+  }
+
   property var jobs: []
   property string failure: ""
   property string page: "queue"
@@ -63,16 +75,16 @@ Ui.Panel {
       audio_format: setting("audio_format", setting("audioFormat", "keep")), dest: setting("dest", "")
     }))
     if (!next.dest) next.dest = defaults.dest
-    options = compatible(next)
+    baseOptions = compatible(savedOptions(next))
   }
 
   function change(key, value) {
-    let next = Object.assign({}, options)
-    if (value === undefined) delete next[key]
-    else next[key] = value
+    const saved = Object.assign({}, baseOptions)
+    if (value === undefined) delete saved[key]
+    else saved[key] = value
+    baseOptions = compatible(saved)
     if (["mode", "quality", "audio_language"].includes(key)) formatId = ""
-    options = compatible(next)
-    persist.restart()
+    if (!privateKeys.includes(key)) persist.restart()
   }
 
   function refresh() {
@@ -86,7 +98,7 @@ Ui.Panel {
   }
 
   function submit(inspect) {
-    if (!link || (inspect ? inspection.running : actions.running)) return
+    if (!canSubmit || (inspect ? inspection.running : actions.running)) return
     folder.commit()
     failure = ""
     if (inspect) inspection.run(["inspect", link, "--options", JSON.stringify(options)])
@@ -99,14 +111,18 @@ Ui.Panel {
   }
 
   function choosePreset(name) {
+    advanced.clearHeaderDraft()
     presetName.text = name
     formatId = ""
-    options = compatible(Object.assign({}, defaults, presets[name] || {}))
+    baseOptions = compatible(Object.assign({}, defaults, savedOptions(presets[name] || {})))
     persist.restart()
   }
 
   onLinkChanged: { formats = []; formatId = ""; inspectedTitle = "" }
-  onSettingsChanged: if (!persist.running) restore()
+  onSettingsChanged: {
+    if (!persist.running && JSON.stringify(settings?.downloadOptions) !== JSON.stringify(savedOptions(baseOptions)))
+      restore()
+  }
   onOpenedChanged: {
     if (opened) {
       refresh()
@@ -132,7 +148,7 @@ Ui.Panel {
     id: persist
     interval: 500
     onTriggered: {
-      const entry = Object.assign({}, root.settings, {downloadOptions: root.options})
+      const entry = Object.assign({}, root.settings, {downloadOptions: root.savedOptions(root.baseOptions)})
       if (root.bar?.shell?.updateEntryInline) root.bar.shell.updateEntryInline(root.moduleName, entry)
     }
   }
@@ -161,7 +177,9 @@ Ui.Panel {
       else {
         const useDefault = !root.settings?.downloadOptions?.dest && !root.settings?.dest && root.options.dest === root.defaultDest
         root.defaultDest = result.dest
-        if (useDefault) root.options = Object.assign({}, root.options, {dest: result.dest})
+        if (useDefault) {
+          root.baseOptions = Object.assign({}, root.baseOptions, {dest: result.dest})
+        }
       }
     }
     onFailure: message => root.failure = message
@@ -242,13 +260,65 @@ Ui.Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    focusTarget: urlField
-    contentWidth: panel.fittedContentWidth(Style.space(560))
-    contentHeight: panel.fittedContentHeight(Math.min(Style.space(710), body.implicitHeight + Style.space(2)))
+    focusTarget: root.showDownload ? urlField : scroll
+    contentWidth: panel.fittedContentWidth(Style.space(580))
+    contentHeight: panel.fittedContentHeight(Math.min(Style.space(710), header.implicitHeight + body.implicitHeight + Style.space(12)))
+
+    ColumnLayout {
+      id: header
+      anchors.top: parent.top
+      anchors.left: parent.left
+      anchors.right: parent.right
+      spacing: Style.space(6)
+      RowLayout {
+        Layout.fillWidth: true
+        Label { text: "yt-dlp"; font.pixelSize: Style.font.title; font.bold: true }
+        Label {
+          Layout.fillWidth: false
+          text: [root.options.engine || "system", root.options.speed || "auto", root.options.browser || ""].filter(Boolean).join("  ·  ")
+          opacity: 0.8
+        }
+        Action {
+          text: strings.t("folder")
+          onClicked: {
+            folder.commit()
+            if (root.options.dest.startsWith("/")) Quickshell.execDetached(["xdg-open", root.options.dest])
+            else root.failure = strings.t("absolute")
+          }
+        }
+      }
+      RowLayout {
+        visible: !!root.failure
+        Layout.fillWidth: true
+        Label { text: root.failure; wrapMode: Text.Wrap; maximumLineCount: 5 }
+        Action { text: "×"; tooltipText: strings.t("dismiss"); onClicked: root.failure = "" }
+      }
+      Ui.PanelSeparator { Layout.fillWidth: true; foreground: root.fg }
+      GridLayout {
+        Layout.fillWidth: true
+        columns: 3
+        uniformCellWidths: true
+        rowSpacing: Style.space(3)
+        Repeater {
+          model: ["queue", "history", "advanced", "automation", "studio", "tools"]
+          delegate: Action {
+            required property string modelData
+            Layout.fillWidth: true
+            selected: root.page === modelData
+            text: strings.t(modelData) + (modelData === "queue" && root.pending.length ? "  " + root.pending.length : "")
+            onClicked: root.page = modelData
+          }
+        }
+      }
+    }
 
     Flickable {
       id: scroll
-      anchors.fill: parent
+      anchors.top: header.bottom
+      anchors.topMargin: Style.space(10)
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.bottom: parent.bottom
       contentHeight: body.implicitHeight
       contentWidth: width
       clip: true
@@ -265,23 +335,7 @@ Ui.Panel {
 
         RowLayout {
           Layout.fillWidth: true
-          Label { text: "yt-dlp"; font.pixelSize: Style.font.title; font.bold: true }
-          Label {
-            Layout.fillWidth: false
-            text: [root.options.engine || "system", root.options.speed || "auto", root.options.browser || ""].filter(Boolean).join("  ·  ")
-            opacity: 0.8
-          }
-          Action {
-            text: strings.t("folder")
-            onClicked: {
-              folder.commit()
-              if (root.options.dest.startsWith("/")) Quickshell.execDetached(["xdg-open", root.options.dest])
-              else root.failure = strings.t("absolute")
-            }
-          }
-        }
-        RowLayout {
-          Layout.fillWidth: true
+          visible: root.showDownload
           Ui.TextField {
             id: urlField
             Layout.fillWidth: true
@@ -293,12 +347,12 @@ Ui.Panel {
           Action { text: strings.t("paste"); onClicked: root.paste(false) }
           Action {
             text: strings.t(inspection.running ? "inspecting" : "inspect")
-            enabled: !!root.link && !inspection.running
+            enabled: root.canSubmit && !inspection.running
             onClicked: root.submit(true)
           }
           Action {
             text: strings.t("add")
-            enabled: !!root.link && !actions.running
+            enabled: root.canSubmit && !actions.running
             active: enabled
             onClicked: root.submit(false)
           }
@@ -306,6 +360,7 @@ Ui.Panel {
         RowLayout {
           Layout.fillWidth: true
           uniformCellSizes: true
+          visible: root.showDownload
           Picker {
             label: strings.t("mode")
             options: ["video", "video-only", "audio", "subtitles", "transcript", "thumbnail", "metadata"].map(k => ({value: k, label: strings.t(k)}))
@@ -323,7 +378,7 @@ Ui.Panel {
             visible: root.options.mode === "audio"
             label: strings.t("format")
             current: root.options.audio_format
-            options: [{value: "keep", label: strings.t("keep")}, "mp3", "m4a", "opus", "flac", "wav"]
+            options: [{value: "keep", label: strings.t("keep")}, "mp3", "m4a", "aac", "opus", "flac", "wav", "vorbis", "alac"]
             onChanged: value => root.change("audio_format", value)
           }
           Picker {
@@ -333,9 +388,9 @@ Ui.Panel {
             onChanged: value => root.choosePreset(value)
           }
         }
-        Label { visible: !!root.inspectedTitle; text: root.inspectedTitle; font.bold: true }
+        Label { visible: root.showDownload && !!root.inspectedTitle; text: root.inspectedTitle; font.bold: true }
         Picker {
-          visible: root.formats.length > 0
+          visible: root.showDownload && root.formats.length > 0
           enabled: root.media
           current: root.formatId
           options: [{value: "", label: strings.t("automatic")}].concat(root.formats.map(f => ({
@@ -350,6 +405,7 @@ Ui.Panel {
         }
         FolderField {
           id: folder
+          visible: root.showDownload
           Layout.fillWidth: true
           home: root.home
           placeholder: strings.t("destination")
@@ -358,28 +414,6 @@ Ui.Panel {
           onCommitted: path => root.change("dest", path || root.defaults.dest)
           onEscaped: root.close()
         }
-        RowLayout {
-          visible: !!root.failure
-          Layout.fillWidth: true
-          Label { text: root.failure; wrapMode: Text.Wrap; maximumLineCount: 5 }
-          Action { text: "×"; tooltipText: strings.t("dismiss"); onClicked: root.failure = "" }
-        }
-        Ui.PanelSeparator { Layout.fillWidth: true; foreground: root.fg }
-        RowLayout {
-          Layout.fillWidth: true
-          uniformCellSizes: true
-          Repeater {
-            model: ["queue", "history", "advanced", "automation"]
-            delegate: Action {
-              required property string modelData
-              Layout.fillWidth: true
-              selected: root.page === modelData
-              text: strings.t(modelData) + (modelData === "queue" && root.pending.length ? "  " + root.pending.length : "")
-              onClicked: root.page = modelData
-            }
-          }
-        }
-
         RowLayout {
           visible: root.page === "queue"
           Layout.fillWidth: true
@@ -457,6 +491,10 @@ Ui.Panel {
             job: rows.items[index] || ({status: "queued"})
             catalog: strings
             onAction: args => root.invoke(args)
+            onStudioRequested: function(path) {
+              if ("sourcePath" in studio) studio.sourcePath = path
+              root.page = "studio"
+            }
           }
         }
         Action {
@@ -469,11 +507,11 @@ Ui.Panel {
           Layout.fillWidth: true
           Ui.TextField { id: presetName; Layout.fillWidth: true; maximumLength: 64; placeholderText: strings.t("presetName") }
           Action {
-            enabled: !!presetName.text.trim()
+            enabled: !!presetName.text.trim() && !advanced.validationError
             text: strings.t("save")
             onClicked: {
               folder.commit()
-              presetCommand.run(["save", presetName.text.trim(), "--options", JSON.stringify(root.options)])
+              presetCommand.run(["save", presetName.text.trim(), "--options", JSON.stringify(root.savedOptions(root.options))])
             }
           }
           Action {
@@ -483,18 +521,40 @@ Ui.Panel {
           }
           Action { text: strings.t("reset"); onClicked: root.choosePreset("") }
         }
+        Label {
+          visible: !!advanced.validationError && !(root.page === "advanced" && advanced.section === "network")
+          text: advanced.validationError
+          wrapMode: Text.Wrap
+        }
         Advanced {
+          id: advanced
           Layout.fillWidth: true
-          visible: root.page === "advanced"
+          visible: root.opened && root.page === "advanced"
           options: root.options
           foreground: root.fg
           onChanged: (key, value) => root.change(key, value)
         }
+        Studio {
+          id: studio
+          Layout.fillWidth: true
+          visible: root.opened && root.page === "studio"
+          catalog: strings
+          onFailure: message => root.failure = message
+        }
+        Tools {
+          Layout.fillWidth: true
+          visible: root.opened && root.page === "tools"
+          catalog: strings
+          options: root.options
+          enabled: !advanced.validationError
+          onFailure: message => root.failure = message
+          onSubmitted: root.refresh()
+        }
         Automation {
           id: automation
           Layout.fillWidth: true
-          visible: root.page === "automation"
-          link: root.link
+          visible: root.opened && root.page === "automation"
+          link: root.canSubmit ? root.link : ""
           options: root.submission
           onFailure: message => root.failure = message
           onSubmitted: root.refresh()

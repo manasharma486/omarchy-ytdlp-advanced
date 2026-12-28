@@ -1,7 +1,9 @@
-## v3.0.0 · Browser and local media tools
+## v3.5.0 · Desktop controls and Studio
 
-The optional Chromium companion sends URLs through a local native messaging host. Load the browser directory and follow browser/README.md. Browser permissions and login sessions are separate.
+- Use Studio for local subtitle editing, timestamp shifts, cue search and preview. Export a copy as SRT, VTT or TXT.
+- Run offline speech recognition, English translation, subtitle embedding and audio normalization without typing a command. Speech requires whisper-cli and your own model.
+- Preview a list of links under Tools, check free space, skip duplicates and confirm custom network settings before queuing.
+- Inspect dependencies, check engine updates and set automatic updates per managed channel. Enable the scheduler separately in Automation.
+- Advanced now includes proxy and request controls, filters, HTTP tuning, filename templates and playlist pacing.
 
-Use captions.py for offline transcription or speech translation into English with an external whisper.cpp model. Use media.py for local loudness normalization and subtitle muxing. These are command-line tools. No speech model, browser permissions or background timer is installed automatically.
-
-The release archive includes the plugin, companion and guides. Download the matching SHA-256 file to verify the archive. Site support, subtitles and authenticated access depend on the source.
+Use only media you can download with permission. Jobs and scheduled rules retain URLs and request options locally. Existing subtitle and media outputs are protected. The browser companion remains optional.

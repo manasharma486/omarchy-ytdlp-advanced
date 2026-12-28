@@ -34,6 +34,14 @@ The original widget has a separate ID, settings and queue. To hide this widget, 
 
 Start with Auto. Try Fast for segmented streams or Recovery on an unreliable connection. Turbo depends on the server and aria2. Higher concurrency can slow downloads or trigger rate limits. Reported speeds are estimates. Available formats, live streams and captions depend on the source.
 
+## Working in the panel
+
+- **Studio** opens local subtitles or media. Search and edit individual cues, preview timing, or export a new subtitle or transcript. Speech, embedding and normalization also run here. [Studio guide](STUDIO.md)
+- **Tools → Batch** previews pasted links or an absolute text file path. It uses the current download options. Review the destination, duplicate count and site names before queuing. If the source or settings change, preview again. A minimum disk threshold checks available space before submission, without reserving capacity.
+- **Tools → Updates** checks a managed channel or switches automatic updates on and off. Install the build in Advanced first. The Automation timer must also be enabled for unattended updates.
+- **Tools → Diagnostics** checks the system engine, EJS, JavaScript and optional programs. Engine availability and browser access can vary by source.
+- **Advanced** includes filtering, filenames, playlist delays, connection count, chunk size, throttling threshold, cookies, proxy and request headers. Only use nonsecret header values. A shared computer may expose command-line arguments to other processes.
+
 ## Guides
 - [Bulk imports and monitoring](BATCH.md) covers text files, duplicate checks, history search and speed reporting.
 
@@ -53,7 +61,7 @@ python3 captions.py lesson.en.srt --srt --offset 350 --keep-repeats -o delayed.s
 
 ## Privacy and limits
 
-Anonymous downloads are the default. Browser authentication gives the selected engine access to browser sessions. Use only trusted engines and sites. Signed-in accounts may be rate limited. This plugin does not provide memberships, decrypt DRM, or guarantee access. Jobs and automation settings can contain complete URLs, filenames and profile names. Local state is under `$XDG_STATE_HOME/madn.ytdlp` or `~/.local/state/madn.ytdlp`. Widget choices are saved by Omarchy. Keep secrets out of presets, headers and shared logs.
+Anonymous downloads are the default. Browser authentication gives the selected engine access to browser sessions. Use only trusted engines and sites. Signed-in accounts may be rate limited. This plugin does not provide memberships, decrypt DRM, or guarantee access. Jobs and automation settings can contain complete URLs, filenames and profile names. Local state is under `$XDG_STATE_HOME/madn.ytdlp` or `~/.local/state/madn.ytdlp`. Omarchy and the panel’s named presets exclude proxy, headers, cookie file, referer and user agent. The private queue and scheduled rules retain those options for retries and later execution. Keep secrets out of presets, headers and shared logs.
 
 ## Development
 

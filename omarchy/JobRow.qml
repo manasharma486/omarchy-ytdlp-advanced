@@ -9,11 +9,13 @@ ColumnLayout {
   id: row
   required property var job
   signal action(var args)
+  signal studioRequested(string path)
   readonly property string status: job.status
   readonly property bool queued: status === "queued"
   readonly property bool running: status === "running"
   readonly property bool paused: status === "paused"
   readonly property bool finished: !queued && !running && !paused
+  readonly property bool hasOutput: status === "completed" && !!job.path
   property bool expanded: false
   spacing: Style.space(4)
   required property var catalog
@@ -59,10 +61,23 @@ ColumnLayout {
       onClicked: row.action([row.paused ? "resume" : "pause", row.job.id])
     }
     Action { visible: !row.finished; text: catalog.t("cancel"); onClicked: row.action(["cancel", row.job.id]) }
-    Action { visible: row.status === "completed" && !!row.job.path; text: catalog.t("open"); onClicked: row.action(["open", row.job.id]) }
+  }
+  // Give history titles and dates the full width, even with all five actions.
+  RowLayout {
+    visible: row.finished
+    Layout.fillWidth: true
+    spacing: Style.space(4)
+    Action { visible: row.hasOutput; text: catalog.t("open"); onClicked: row.action(["open", row.job.id]) }
     Action { visible: row.status === "completed"; text: catalog.t("folder"); onClicked: row.action(["folder", row.job.id]) }
-    Action { visible: row.finished; text: catalog.t("retry"); onClicked: row.action(["retry", row.job.id]) }
-    Action { visible: row.finished; text: "×"; tooltipText: catalog.t("remove"); onClicked: row.action(["remove", row.job.id]) }
+    Action {
+      visible: row.hasOutput
+      text: catalog.t("studio")
+      tooltipText: catalog.t("openStudio")
+      onClicked: row.studioRequested(row.job.path)
+    }
+    Item { Layout.fillWidth: true }
+    Action { text: catalog.t("retry"); onClicked: row.action(["retry", row.job.id]) }
+    Action { text: "×"; tooltipText: catalog.t("remove"); onClicked: row.action(["remove", row.job.id]) }
   }
   Rectangle {
     visible: row.running && row.job.progress > 0 && row.job.phase === "downloading"

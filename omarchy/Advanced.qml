@@ -66,6 +66,44 @@ ColumnLayout {
     return {value: value, label: trOption(key || value)}
   }
 
+  readonly property var headerNames: Object.keys(options.headers || {})
+  readonly property bool draftPending: !!(headerName.text || headerValue.text)
+  readonly property string headerIssue: {
+    if (!draftPending) return ""
+    const name = headerName.text.trim().toLowerCase()
+    const value = headerValue.text.trim()
+    if (headerNames.length >= 12) return trOption("headersFull")
+    if (name && !/^[a-z][a-z0-9-]{0,62}$/.test(name)) return trOption("badHeader")
+    if (["host", "cookie", "authorization", "proxy-authorization", "content-length",
+         "transfer-encoding", "connection", "constructor", "prototype"].includes(name)
+        || /(?:^|-)(?:auth|token|access-token|api-key|apikey|secret|cookie|password)(?:-|$)/.test(name))
+      return trOption("restrictedHeader")
+    if (headerNames.some(k => k.toLowerCase() === name)) return trOption("duplicateHeader")
+    if (/[\x00-\x1f\x7f]/.test(value) || /^(?:bearer|basic)\s/i.test(value))
+      return trOption("restrictedHeader")
+    return name && value ? "" : trOption("headerPair")
+  }
+  readonly property string validationError: headerIssue || (draftPending ? trOption("pendingHeader") : "")
+
+  function clearHeaderDraft() {
+    headerName.clear()
+    headerValue.clear()
+  }
+
+  function addHeader() {
+    if (headerIssue || !draftPending) return
+    const next = Object.assign({}, options.headers || {})
+    next[headerName.text.trim()] = headerValue.text.trim()
+    clearHeaderDraft()
+    changed("headers", next)
+  }
+
+  function removeHeader(name) {
+    const next = Object.assign({}, options.headers)
+    delete next[name]
+    changed("headers", Object.keys(next).length ? next : undefined)
+  }
+
   component Page: GridLayout {
     Layout.fillWidth: true
     columns: 2
@@ -160,7 +198,8 @@ ColumnLayout {
     rowSpacing: Style.space(4)
     columnSpacing: Style.space(4)
     Repeater {
-      model: ["transfer", "media", "captions", "playlists", "clips", "access"]
+      model: ["transfer", "media", "captions", "playlists", "clips", "access",
+              "network", "filters", "files"]
       delegate: Button {
         required property string modelData
         Layout.fillWidth: true
@@ -277,7 +316,7 @@ ColumnLayout {
     PanelSeparator { Layout.columnSpan: 2; Layout.fillWidth: true; foreground: advanced.foreground }
     Field { key: "fragments"; numeric: true; hint: "1–16" }
     Field { key: "rate"; hint: "5M" }
-    Field { key: "retries"; numeric: true; hint: advanced.trOption("auto") }
+    Field { key: "retries"; hint: "0–100 / infinite" }
     Field { key: "max_filesize"; hint: "2G" }
     Hint { text: advanced.trOption("transferHint") }
   }
@@ -373,6 +412,90 @@ ColumnLayout {
     Hint { text: advanced.trOption("liveHint") }
   }
 
+  Filters {
+    visible: advanced.section === "filters" || advanced.section === "files"
+    Layout.fillWidth: true
+    section: advanced.section
+    options: advanced.options
+    catalog: strings
+    foreground: advanced.foreground
+    onChanged: (key, value) => advanced.changed(key, value)
+  }
+
+  Page {
+    visible: advanced.section === "network"
+    Field { key: "connections"; numeric: true; hint: "1–16" }
+    Field { key: "chunk_size"; hint: "1M" }
+    Field { key: "throttled_rate"; hint: "100K" }
+    Field { key: "proxy"; hint: "socks5://localhost:1080" }
+    Field { key: "referer"; hint: "https://example.org/" }
+    Field { key: "user_agent"; hint: advanced.trOption("default") }
+    Hint { text: advanced.trOption("networkHint") }
+    PanelSectionHeader {
+      Layout.columnSpan: 2
+      foreground: advanced.foreground
+      text: advanced.trOption("headers")
+    }
+    Repeater {
+      model: advanced.headerNames
+      delegate: RowLayout {
+        id: savedHeader
+        required property string modelData
+        Layout.columnSpan: 2
+        Layout.fillWidth: true
+        Hint {
+          Layout.minimumWidth: 0
+          text: savedHeader.modelData
+        }
+        Button {
+          text: advanced.trOption("removeHeader")
+          foreground: advanced.foreground
+          fontSize: Style.font.caption
+          focusable: true
+          onClicked: advanced.removeHeader(savedHeader.modelData)
+        }
+      }
+    }
+    RowLayout {
+      Layout.columnSpan: 2
+      Layout.fillWidth: true
+      TextField {
+        id: headerName
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        foreground: advanced.foreground
+        placeholderText: advanced.trOption("headerName")
+        maximumLength: 64
+        onAccepted: headerValue.forceActiveFocus()
+      }
+      TextField {
+        id: headerValue
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        foreground: advanced.foreground
+        placeholderText: advanced.trOption("headerValue")
+        maximumLength: 1024
+        onAccepted: advanced.addHeader()
+      }
+      Button {
+        text: advanced.trOption("addHeader")
+        enabled: advanced.draftPending && !advanced.headerIssue
+        opacity: enabled ? 1 : 0.5
+        foreground: advanced.foreground
+        fontSize: Style.font.caption
+        focusable: true
+        bordered: true
+        onClicked: advanced.addHeader()
+      }
+    }
+    Hint {
+      text: advanced.validationError
+      visible: !!text
+      color: advanced.headerIssue ? Commons.Color.urgent : advanced.foreground
+    }
+    Hint { text: advanced.trOption("headerHint") }
+  }
+
   Page {
     visible: advanced.section === "access"
     Choice {
@@ -380,7 +503,10 @@ ColumnLayout {
       Layout.columnSpan: 2
       options: [advanced.choice("", "off"), {value: "firefox", label: "Firefox"},
                 {value: "chrome", label: "Chrome"}, {value: "chromium", label: "Chromium"},
-                {value: "brave", label: "Brave"}]
+                {value: "brave", label: "Brave"}, {value: "edge", label: "Edge"},
+                {value: "opera", label: "Opera"}, {value: "vivaldi", label: "Vivaldi"}]
+      enabled: !advanced.options.cookies_file
+      opacity: enabled ? 1 : 0.5
     }
     Field {
       key: "profile"
@@ -389,5 +515,12 @@ ColumnLayout {
       hint: advanced.trOption("default")
     }
     Hint { text: advanced.trOption("accessHint") }
+    Field {
+      key: "cookies_file"
+      Layout.columnSpan: 2
+      hint: "/path/cookies.txt"
+      enabled: !advanced.options.browser
+    }
+    Hint { text: advanced.trOption("cookiesHint") }
   }
 }

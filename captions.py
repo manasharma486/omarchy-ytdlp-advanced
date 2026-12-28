@@ -41,7 +41,7 @@ def read_cues(path):
                 break
 
 
-def render(path, *, timestamps=False, clean=True, offset=0, search="", srt=False):
+def render(path, *, timestamps=False, clean=True, offset=0, search="", srt=False, vtt=False):
     previous, last_end, rows = [], -10000, []
     for start, end, text in read_cues(path):
         words = text.split()
@@ -55,9 +55,11 @@ def render(path, *, timestamps=False, clean=True, offset=0, search="", srt=False
         if not text or search.casefold() not in text.casefold() or end + offset <= 0:
             continue
         a, b = stamp(start + offset), stamp(end + offset)
-        if srt:
+        if vtt:
+            rows.append(f"{a} --> {b}\n{html.escape(text, quote=False)}\n")
+        elif srt:
             times = f"{a} --> {b}".replace(".", ",")
-            rows.append(f"{len(rows)+1}\n{times}\n{html.escape(text, quote=False)}\n")
+            rows.append(f"{len(rows)+1}\n{times}\n{text}\n")
         else:
             rows.append((f"[{a}] " if timestamps else "") + text)
     return "\n".join(rows) + ("\n" if rows else "")

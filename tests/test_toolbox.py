@@ -1,0 +1,54 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import toolbox
+
+
+class Tools(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "links.txt"
+        self.path.write_text("https://example.com/a\nhttps://example.com/a\n")
+        self.request = dict(action="preview", file=str(self.path), options={"dest":tmp.name})
+        mock = patch("batch.jobs.dispatch", side_effect=lambda action, **kw: [] if action == "list" else {"id":"1"})
+        self.dispatch = mock.start()
+        self.addCleanup(mock.stop)
+
+    def test_changed_file(self):
+        result = toolbox.run(self.request)
+        self.assertEqual(result["skipped_lines"], [2])
+        self.assertEqual(result["sites"], ["example.com"])
+        self.request.update(action="enqueue", signature=result["signature"])
+        self.path.write_text("https://other.example.org/a")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            toolbox.run(self.request)
+        self.assertEqual(self.dispatch.call_count, 1)
+
+    def test_paste_preview_then_queue(self):
+        self.request.update(file="", links="https://example.org/b")
+        result = toolbox.run(self.request)
+        self.request.update(action="enqueue", signature=result["signature"])
+        self.assertEqual(toolbox.run(self.request)["ids"], ["1"])
+        self.assertEqual(self.dispatch.call_args.kwargs["url"], "https://example.org/b")
+
+    def test_rejects_unconfirmed_credentials(self):
+        self.request["options"]["browser"] = "firefox"
+        with self.assertRaisesRegex(ValueError, "confirm"):
+            toolbox.run(self.request)
+        self.dispatch.assert_not_called()
+        self.assertEqual(toolbox.run(dict(self.request, allowAuth=True))["accepted"], 1)
+
+    def test_oversize_and_nonregular(self):
+        self.path.write_bytes(b" " * (toolbox.LIMIT+1))
+        for path in (str(self.path), "/dev/null"):
+            with self.assertRaises(ValueError):
+                toolbox.run(dict(self.request, file=path))
+
+    def test_disk_and_programs(self):
+        self.assertGreater(toolbox.run({"action":"disk","dest":str(self.path.parent)})["free_bytes"], 0)
+        with patch("engine.doctor", return_value={}):
+            doctor = toolbox.run({"action":"doctor"})
+        self.assertTrue(any(row["package"] == "aria2" for row in doctor["packages"]))
