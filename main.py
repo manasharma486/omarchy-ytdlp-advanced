@@ -135,7 +135,7 @@ def default_dest():
                                        stderr=subprocess.DEVNULL, timeout=2).strip()
         if os.path.isabs(path) and Path(path) != Path.home():
             return path
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, UnicodeError, subprocess.SubprocessError):
         pass
     return str(Path.home() / "Downloads")
 
@@ -143,7 +143,7 @@ def default_dest():
 def run(command, **kwargs):
     if command == "default-dest":
         return {"dest": default_dest()}
-    if command == "add" and "dest" not in kwargs["options"]:
+    if command == "add" and kwargs["options"].get("dest", "") == "":
         kwargs["options"]["dest"] = default_dest()
     if command == "folders":
         return folders(**kwargs)

@@ -309,7 +309,7 @@ ColumnLayout {
     Flag { key: "embed_metadata" }
     Flag {
       key: "embed_thumbnail"
-      enabled: advanced.options.container !== "webm" && !(advanced.options.mode === "audio" && advanced.options.audio_format === "wav")
+      enabled: advanced.options.mode === "audio" ? advanced.options.audio_format !== "wav" : advanced.options.container !== "webm"
       opacity: enabled ? 1 : 0.45
     }
     Flag { key: "split_chapters" }

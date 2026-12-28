@@ -48,13 +48,22 @@ Ui.Panel {
   readonly property bool media: ["video", "video-only", "audio"].includes(options.mode)
   readonly property var submission: formatId && media ? Object.assign({}, options, {format_id: formatId}) : options
 
+  function compatible(next) {
+    if ((next.container === "webm" && ["h264", "h265", "hevc", "avc"].includes(next.codec)) ||
+        (next.container === "mov" && ["vp9", "vp09", "av1", "av01"].includes(next.codec)))
+      delete next.codec
+    if (next.mode === "audio" ? next.audio_format === "wav" : next.container === "webm")
+      delete next.embed_thumbnail
+    return next
+  }
+
   function restore() {
     const next = Object.assign({}, defaults, setting("downloadOptions", {
       mode: setting("mode", "video"), quality: setting("quality", "best"),
       audio_format: setting("audio_format", setting("audioFormat", "keep")), dest: setting("dest", "")
     }))
     if (!next.dest) next.dest = defaults.dest
-    options = next
+    options = compatible(next)
   }
 
   function change(key, value) {
@@ -62,9 +71,7 @@ Ui.Panel {
     if (value === undefined) delete next[key]
     else next[key] = value
     if (["mode", "quality", "audio_language"].includes(key)) formatId = ""
-    if ((next.mode === "audio" && next.audio_format === "wav") || next.container === "webm")
-      delete next.embed_thumbnail
-    options = next
+    options = compatible(next)
     persist.restart()
   }
 
@@ -94,7 +101,7 @@ Ui.Panel {
   function choosePreset(name) {
     presetName.text = name
     formatId = ""
-    options = Object.assign({}, defaults, presets[name] || {})
+    options = compatible(Object.assign({}, defaults, presets[name] || {}))
     persist.restart()
   }
 

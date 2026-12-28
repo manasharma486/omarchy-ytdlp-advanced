@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Send to Omarchy Downloads",
+  "version": "3.0.0",
+  "description": "Send a page, media link or selected tabs to your local Omarchy queue.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApgJaIMV2pZvy6d6hITsKQCAl+8EZWHKjDk4J1EYOS2jZlgA6TldUUtH5L952uD/m5ux05NfXJ0D7P9Y3hwzwiZ54DYqmA2ysoE7+MO3ExD9EiFwBMBTITV5QxIFfPsez0rnQQbFmFitGYdKA6QhRQWZ3tAJ9dhrK4zxBb7gWuA1RT3L26PJsKpUcX6pxa1RuVbyBUyrAaMKxj4TFWJDFP28Q3EJWI6lZfTncuFFAYaqs1gK7MdH0yGjmLm6PE4ow0mThl8VwzKX2TYL8vfxeLAlNH2WITM00Gt7BN4Z5T40NSbQ8ymQ31zXFqgqyv2Yb886XVUusyLjP4t+8s030uQIDAQAB",
+  "permissions": ["activeTab", "contextMenus", "nativeMessaging"],
+  "optional_permissions": ["tabs"],
+  "action": {"default_popup": "popup.html", "default_title": "Send to Omarchy"},
+  "background": {"service_worker": "worker.js"}
+}

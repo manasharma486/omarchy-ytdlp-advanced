@@ -25,6 +25,7 @@ jobs:
           sudo apt-get install -y ffmpeg
           python -m pip install yt-dlp
           python tools/smoke.py
+          python -m unittest discover -s tests -p test_media.py
       - name: Validate browser scripts
         if: hashFiles('browser/*.js') != ''
         run: for f in browser/*.js; do node --check "$f"; done

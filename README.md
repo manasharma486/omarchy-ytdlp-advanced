@@ -68,3 +68,18 @@ python3 tools/package.py
 The smoke test runs real yt-dlp and FFmpeg on local generated media. Packaging reads committed files. CI tests two Python versions and checks the archive before publishing matching version tags.
 
 Based on [Alexander Zeitler’s Omarchy yt-dlp plugin](https://github.com/AlexZeitler/omarchy-yt-dlp-plugin). MIT licensed.
+
+## Browser and offline processing
+
+The optional [Chromium companion](browser/README.md) sends current pages, right-clicked links or selected tabs through native messaging. It requires a separate setup step. The queue is anonymous by default.
+
+For speech without supplied subtitles, use a local whisper.cpp model and the whisper-cli executable. On Arch the package is whisper-cpp. Provide a multilingual model for translation to English. A model is not included. Speech recognition is approximate, so review its output. These commands operate on local files in the terminal.
+
+~~~sh
+python3 captions.py lecture.mp4 --model /path/to/ggml-base.bin --language auto -o lecture.srt
+python3 captions.py lecture.mp4 --model /path/to/ggml-base.bin --translate -o english.srt
+python3 media.py embed lecture.mp4 captioned.mkv --subtitles lecture.srt
+python3 media.py normalize lecture.mp4 lecture.opus --target -16
+~~~
+
+Embedding copies the first video stream and the audio streams and adds one text track. Use compatible streams for MP4. Audio normalization is a separate FFmpeg encode. The tools refuse to replace an existing output.

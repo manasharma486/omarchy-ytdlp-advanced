@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Omarchy Downloads</title>
+<style>
+body{font:14px system-ui;background:#151921;color:#edf2fb;width:280px;margin:18px}
+h1{font-size:17px}p{color:#bbc9db;overflow-wrap:anywhere}select,button,input{font:inherit;width:100%;box-sizing:border-box;color:inherit;background:#242d3a;border:1px solid #485365;border-radius:6px;padding:8px;margin:5px 0 10px}
+button{cursor:pointer}#send{background:#94d7c4;color:#101c21;font-weight:600}
+</style>
+<h1>Omarchy Downloads</h1>
+<p id="site">Checking current page…</p>
+<label>Download<select id="mode"><option value="video">Video + audio</option><option value="audio">Audio</option><option value="subtitles">Subtitles</option><option value="transcript">Transcript</option><option value="thumbnail">Thumbnail</option></select></label>
+<label>Subtitle languages<input id="languages" value="en" maxlength="64"></label>
+<button id="send">Queue current tab</button>
+<button id="many">Queue selected tabs</button>
+<p id="status" role="status"></p>
+<script src="popup.js"></script></html>
