@@ -22,7 +22,7 @@ python3 extras.py tick
 python3 extras.py timer remove
 ```
 
-Install once to enable scheduled work. The systemd user timer checks every minute while your user manager is running. It checks overdue rules on your next login. It also runs `engine.py update-all`, which only contacts upstream for channels you opted into, at most once a day per channel. The timer points at the current installation. Reinstall it after moving the plugin or changing Python installations. Removing the timer leaves rules and queue jobs intact. The manual `tick` command checks due rules once and skips engine updates.
+Install once to enable scheduled work. The systemd user timer checks every minute while your user manager is running. It checks overdue rules on your next login. A separate hourly timer runs `engine.py update-all`, which only contacts upstream for channels you opted into, at most once a day per channel. The timer points at the current installation. Reinstall it after moving the plugin or changing Python installations. Removing the timer leaves rules and queue jobs intact. The manual `tick` command checks due rules once and skips engine updates.
 
 ## Schedule a download
 
@@ -51,9 +51,9 @@ python3 extras.py record "$STREAM_URL" --at 2027-02-01T19:00 --duration 3600 --r
 python3 extras.py record "$STREAM_URL" --options '{"live_from_start":true}'
 ```
 
-Without `--at`, the job enters the queue immediately. yt-dlp polls supported upcoming streams every 60 seconds by default. Waiting uses a worker slot. A duration requests a media time range via FFmpeg, which depends on the stream and can differ from wall-clock time. Without a duration the worker records until the stream ends or the job is cancelled. Recording from the beginning is experimental and limited to supported providers.
+Without `--at`, the job enters the queue immediately. yt-dlp polls supported upcoming streams every 60 seconds by default. Recordings use a separate worker slot with a one-hour startup deadline. A duration requests a media time range via FFmpeg, which depends on the stream and can differ from wall-clock time. Without a duration the worker records until the stream ends or the job is cancelled. Recording from the beginning is experimental and limited to supported providers.
 
-The optional `--reconnect` setting lets the timer retry a failed recording up to ten times. Recovery depends on what the source still serves. A retry can have gaps or start a new range, and the requested duration applies per attempt. Cancellation and successful completion stop retries. Use `python3 main.py cancel JOB_ID` to stop a waiting or active job.
+The optional `--reconnect` setting lets the timer retry a failed recording up to ten times. Recovery depends on what the source still serves. A retry can have gaps or start a new range. Timed retries use the remaining wall-clock duration from the first attempt. Cancellation and successful completion stop retries. Use `python3 main.py cancel JOB_ID` to stop a waiting or active job.
 
 ## Manage rules and check usage
 
@@ -66,8 +66,8 @@ python3 extras.py remove "$RULE_ID"
 python3 extras.py stats
 ```
 
-Rule controls only affect future submissions. Use `run` to trigger a check immediately, including another run of a submitted one-shot rule. Check `error` and `last_job` in the returned rule for submission status. The scheduler writes a disabled checkpoint before calling the queue. If interrupted during submission, check the queue before resuming the rule to avoid duplicates.
+Rule controls only affect future submissions. Use `run` to trigger a check immediately, including another run of a submitted one-shot rule. Check `error` and `last_job` in the returned rule for submission status. Subscriptions reconcile interrupted submissions by matching the private archive on the next check. For one-shot rules the scheduler writes a disabled checkpoint before calling the queue. If interrupted during submission, check the queue before resuming the rule to avoid duplicates.
 
-Statistics cover retained jobs. The speed estimate sums reported rates from running jobs. Output size sums distinct available files reported by completed jobs. For a playlist this may include only the last file.
+Statistics cover retained jobs. The speed estimate sums reported rates from running jobs. Output size sums distinct available files reported by completed jobs. The worker retains up to 2,000 paths per playlist. Older jobs may report only the final file.
 
 Rules, presets and per-subscription archives are local under `$XDG_STATE_HOME/madn.ytdlp`, normally `~/.local/state/madn.ytdlp`. Removing a rule preserves its archive. Do not store secrets in URLs or headers. Use browser access only for sources you trust.

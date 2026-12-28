@@ -17,6 +17,7 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 UNIT = "madn-ytdlp-schedule"
+UPDATES = "madn-ytdlp-update"
 
 
 def state():
@@ -44,8 +45,13 @@ def store():
     path = state() / "automation.json"
     with (state() / "automation.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        original = path.read_text() if path.exists() else ""
-        data = json.loads(original) if original else {"presets": {}, "rules": {}}
+        try:
+            data = json.loads(path.read_text()) if path.exists() else {"presets": {}, "rules": {}}
+            if not isinstance(data, dict) or any(not isinstance(data.get(k), dict)
+                                                for k in ("presets", "rules")):
+                raise ValueError
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"Invalid scheduler state in {path}. Restore a backup or move this file aside.") from exc
         yield data
         payload = json.dumps(data, allow_nan=False)
         if not path.exists() or path.read_text() != payload:
@@ -127,17 +133,35 @@ def connected(name):
         return False
 
 
+def save_state(data):
+    write_file(state() / "automation.json", json.dumps(data, allow_nan=False))
+
+
 def process(rule, now, data, force=False):
-    if not force and (not rule["enabled"] or rule["next"] is None or rule["next"] > now):
+    enabled = rule["enabled"]
+    original_next = rule["next"]
+    if not force and (not enabled or original_next is None or original_next > now):
         return False
     if rule["network"] and not connected(rule["network"]):
         rule["error"] = "Waiting for selected network"
         return False
+    opts = rule["options"]
+    subscription = rule["kind"] == "subscribe"
+    uncertain = False
     retry = False
-    enabled = rule["enabled"]
     try:
-        if rule["last_job"]:
-            previous = next((job for job in queue("list") if job["id"] == rule["last_job"]), {})
+        if rule["last_job"] or rule.get("recovering"):
+            jobs = queue("list")
+            if not isinstance(jobs, list):
+                raise ValueError("Invalid queue result")
+            previous = next((j for j in jobs if j["id"] == rule["last_job"]), {})
+            if subscription and rule.get("recovering"):
+                # A submission may have reached the queue before its response was lost.
+                previous = next((j for j in jobs if j.get("options", {}).get("archive") == opts["archive"]
+                                 and j["status"] in ("queued", "running", "paused")), previous)
+                if previous:
+                    rule["last_job"] = previous["id"]
+                rule.pop("recovering", None)
             if previous.get("status") in ("queued", "running", "paused"):
                 rule["error"] = "Previous job still active" if force or rule["every"] else ""
                 return False
@@ -146,30 +170,70 @@ def process(rule, now, data, force=False):
                     rule.update(enabled=False, next=None, error="")
                     return False
                 retry = True
+                if opts.get("duration"):
+                    start = previous.get("started") or previous.get("created") or now
+                    end = rule.setdefault("record_until", start + int(opts["duration"]))
+                    remaining = int(end - now)
+                    if remaining <= 0:
+                        rule.update(enabled=False, next=None, error="Recording window ended")
+                        return False
+                    opts = {**opts, "duration": remaining}
 
-        # Queue and scheduler state are separate. Leave an explicit, disabled
-        # checkpoint if the process dies after submission but before saving the ID.
-        rule.update(enabled=False, error="Submission interrupted. Check queue before resuming.")
-        write_file(state() / "automation.json", json.dumps(data, allow_nan=False))
-        if retry:
+        # A subscription can reconcile the queue by its private archive after interruption.
+        # One-shot rules are paused on ambiguous submissions to avoid duplicate work.
+        if subscription:
+            rule.update(recovering=True, error="Checking previous submission")
+            if not force:
+                rule["next"] = now + rule["every"]
+        else:
+            rule.update(enabled=False, error="Submission interrupted. Check queue before resuming.")
+        save_state(data)
+        uncertain = True
+        if retry and not opts.get("duration"):
             job = queue("retry", rule["last_job"])
+        else:
+            job = enqueue(rule["url"], opts)
+        rule.update(last_job=job["id"], error="", enabled=enabled)
+        rule.pop("recovering", None)
+        if retry:
             rule["reconnect"] -= 1
         else:
-            job = enqueue(rule["url"], rule["options"])
-        rule.update(last_job=job["id"], error="", enabled=enabled)
+            rule.pop("record_until", None)
         if rule["every"]:
             rule["next"] = now + rule["every"]
         elif rule.get("reconnect"):
             rule["next"] = now + 60
         else:
             rule.update(enabled=False, next=None)
-    except (subprocess.TimeoutExpired, json.JSONDecodeError, KeyError):
-        rule.update(enabled=False, error="Unknown submission result. Check queue before resuming.")
-    except (ValueError, OSError, subprocess.SubprocessError):
-        # Never put URLs, cookie values or child stderr into journal diagnostics.
-        rule.update(enabled=enabled, error="Queue submission failed. Check queue settings and retry.")
-        rule["next"] = now + (rule["every"] or 300)
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        ambiguous = uncertain and isinstance(exc, (subprocess.TimeoutExpired, json.JSONDecodeError,
+                                                  KeyError, TypeError))
+        if ambiguous and not subscription:
+            rule.update(enabled=False, error="Unknown submission result. Check queue before resuming.")
+        else:
+            if not ambiguous:
+                rule.pop("recovering", None)
+            rule.update(enabled=enabled, error="Queue request failed. Check queue settings and retry.")
+        rule["next"] = original_next if force else now + (rule["every"] or 300)
     return True
+
+
+def tick(data, now):
+    results = []
+    for rid, rule in data["rules"].items():
+        try:
+            if not isinstance(rule, dict) or rule["id"] != rid or rule["kind"] not in (
+                    "schedule", "record", "subscribe") or not isinstance(rule["options"], dict):
+                raise ValueError
+            changed = process(rule, now, data)
+        except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+            # Keep damaged rules for inspection without blocking other work.
+            results.append({"id": rid, "error": "Invalid rule in automation.json"})
+            continue
+        if changed:
+            save_state(data)
+            results.append({"id": rid, "error": rule["error"]})
+    return results
 
 
 def speed_bytes(value):
@@ -190,12 +254,20 @@ def stats(jobs):
         modes[job["options"].get("mode", "video")] += 1
         if job["status"] == "running":
             speed += int(job.get("speed_bps") or speed_bytes(job.get("speed", "")))
-        if job["status"] == "completed" and job.get("path") and job["path"] not in seen:
-            path = Path(job["path"])
+        if job["status"] != "completed":
+            continue
+        paths = job.get("paths") or [job.get("path")]
+        if not job.get("paths") and job.get("output_bytes"):
+            size += int(job["output_bytes"])
+            continue
+        for filename in paths:
+            if not filename or filename in seen:
+                continue
+            path = Path(filename)
             try:
                 if path.is_file():
                     size += path.stat().st_size
-                    seen.add(job["path"])
+                    seen.add(filename)
             except OSError:
                 pass
     return dict(total=len(jobs), counts=counts, by_mode=modes, by_day=days,
@@ -206,13 +278,20 @@ def unit_files():
     # Escape systemd specifiers and environment expansion in executable arguments.
     def quote(value):
         return json.dumps(str(value), ensure_ascii=False).replace("%", "%%").replace("$", "$$")
+    env = {
+        "PATH": os.pathsep.join(p for p in os.get_exec_path() if os.path.isabs(p)),
+        "XDG_STATE_HOME": str(state().parent),
+    }
+    environment = "Environment=" + " ".join(
+        json.dumps(f"{name}={value}", ensure_ascii=False).replace("%", "%%")
+        for name, value in env.items())
     service = f"""[Unit]
 Description=Check Omarchy yt-dlp subscriptions and schedules
 
 [Service]
 Type=oneshot
 ExecStart={quote(sys.executable)} {quote(ROOT / 'extras.py')} tick
-ExecStart={quote(sys.executable)} {quote(ROOT / 'engine.py')} update-all
+{environment}
 UMask=0077
 StandardOutput=null
 # main.py spawns a detached worker which must outlive this short check.
@@ -229,7 +308,30 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 """
-    return {UNIT + ".service": service, UNIT + ".timer": timer}
+    update = f"""[Unit]
+Description=Check opted-in Omarchy yt-dlp engines
+
+[Service]
+Type=oneshot
+ExecStart={quote(sys.executable)} {quote(ROOT / 'engine.py')} update-all
+{environment}
+UMask=0077
+StandardOutput=null
+TimeoutStartSec=15min
+"""
+    update_timer = """[Unit]
+Description=Check opted-in Omarchy yt-dlp engines hourly
+
+[Timer]
+OnStartupSec=2min
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+    return {UNIT + ".service": service, UNIT + ".timer": timer,
+            UPDATES + ".service": update, UPDATES + ".timer": update_timer}
 
 
 def timer(action):
@@ -245,10 +347,11 @@ def timer(action):
         for filename, body in unit_files().items():
             write_file(root / filename, body)
         systemctl("daemon-reload")
-        systemctl("enable", "--now", name)
+        systemctl("enable", "--now", name, UPDATES + ".timer")
     if action == "remove":
-        if (root / name).exists():
-            systemctl("disable", "--now", name)
+        for timer_name in (name, UPDATES + ".timer"):
+            if (root / timer_name).exists():
+                systemctl("disable", "--now", timer_name)
         for filename in unit_files():
             (root / filename).unlink(missing_ok=True)
         systemctl("daemon-reload")
@@ -297,6 +400,8 @@ def execute(args):
         return stats(queue("list"))
     if action == "timer":
         return timer(args.operation)
+    if action == "add" and args.preset is None:
+        return enqueue(args.url, parse_options(args.options))
     with store() as data:
         now = int(time.time())
         presets, rules = data["presets"], data["rules"]
@@ -313,7 +418,7 @@ def execute(args):
         if action == "list":
             return list(rules.values())
         if action == "tick":
-            return [{"id": r["id"], "error": r["error"]} for r in rules.values() if process(r, now, data)]
+            return tick(data, now)
         if action in ("add", "record", "subscribe", "schedule"):
             if args.preset is not None and args.preset not in presets:
                 raise ValueError("Unknown preset")
@@ -343,9 +448,18 @@ def execute(args):
 def main(argv=None):
     os.umask(0o077)
     try:
-        print(json.dumps(execute(parser().parse_args(argv)), allow_nan=False))
+        args = parser().parse_args(argv)
+        result = execute(args)
+        if args.action == "tick":
+            for record in result:
+                if record["error"]:
+                    print(record["error"], file=sys.stderr)
+        print(json.dumps(result, allow_nan=False))
     except (ValueError, OSError, KeyError, TypeError, OverflowError, subprocess.SubprocessError) as exc:
-        print(json.dumps({"error": str(exc) if isinstance(exc, ValueError) else "Automation failed. Check settings and user service."}))
+        message = str(exc) if isinstance(exc, ValueError) else "Automation failed. Check settings and user service."
+        if (sys.argv[1:] if argv is None else argv)[:1] == ["tick"]:
+            print(message, file=sys.stderr)
+        print(json.dumps({"error": message}))
         return 1
     return 0
 

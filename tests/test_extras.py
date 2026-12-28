@@ -118,6 +118,73 @@ class Automation(unittest.TestCase):
         self.assertFalse(self.cli("list")[0]["enabled"])
         self.assertEqual(self.enqueue.call_count, 1)
 
+    def test_forced_failure_keeps_schedule(self):
+        original = self.cli("schedule", URL, "--at", "2030-01-01")
+        self.enqueue.side_effect = ValueError("Queue unavailable")
+        failed = self.cli("run", original["id"])
+        self.assertEqual(failed["next"], original["next"])
+        self.assertTrue(failed["enabled"])
+        self.assertTrue(failed["error"])
+
+    def test_transient_list_failure_preserves_rule(self):
+        rule = self.cli("subscribe", URL)
+        self.now.return_value += rule["every"]
+        with patch.object(extras, "queue", side_effect=subprocess.TimeoutExpired("list", 30)):
+            self.cli("tick")
+        changed = self.cli("list")[0]
+        self.assertTrue(changed["enabled"])
+        self.assertGreater(changed["next"], self.now.return_value)
+
+    def test_reconcile_interrupted_subscription(self):
+        self.enqueue.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.cli("subscribe", URL)
+        rule = self.cli("list")[0]
+        self.assertTrue(rule["enabled"])
+        self.now.return_value = rule["next"]
+        existing = {"id": "found", "status": "running", "options": rule["options"]}
+        with patch.object(extras, "queue", return_value=[existing]):
+            self.cli("tick")
+        self.assertEqual(self.cli("list")[0]["last_job"], "found")
+        self.assertEqual(self.enqueue.call_count, 1)
+
+    def test_broken_rules_do_not_stop_later_checks(self):
+        with extras.store() as data:
+            data["rules"]["broken"] = {"id": "broken"}
+        self.cli("schedule", URL, "--at", "2024-03-09T16:01:00+00:00")
+        self.now.return_value += 60
+        result = self.cli("tick")
+        self.assertIn("automation.json", result[0]["error"])
+        self.assertEqual(result[1]["error"], "")
+        self.enqueue.assert_called_once_with(URL, {})
+
+    def test_corrupt_state_reports_error_plain_add_works(self):
+        (extras.state() / "automation.json").write_text("{")
+        with self.assertRaisesRegex(ValueError, "automation.json"):
+            self.cli("tick")
+        self.cli("add", URL)
+        self.enqueue.assert_called_once_with(URL, {})
+
+    def test_duration_reconnect_uses_remaining_window(self):
+        rule = self.cli("record", URL, "--duration", "90", "--reconnect", "2")
+        first = {"id": "a", "status": "failed", "started": self.now.return_value}
+        self.now.return_value += 60
+        with patch.object(extras, "queue", return_value=[first]):
+            self.cli("tick")
+            self.assertEqual(self.enqueue.call_args[0][1]["duration"], 30)
+            self.now.return_value += 60
+            self.cli("tick")
+        self.assertEqual(self.enqueue.call_count, 2)
+        self.assertFalse(self.cli("list")[0]["enabled"])
+
+    def test_playlist_bytes(self):
+        files = [self.home / name for name in ("one", "two")]
+        for file in files:
+            file.write_bytes(b"clip")
+        job = dict(created=1, status="completed", options={}, path=str(files[-1]),
+                   paths=list(map(str, files)))
+        self.assertEqual(extras.stats([job, job])["output_bytes"], 8)
+
     def test_validation(self):
         for cmd in [("subscribe", "file:///etc/passwd"), ("subscribe", URL, "--minutes", "0"),
                     ("record", URL, "--duration", "0"), ("save", "one", "--options", "null"),
@@ -152,9 +219,14 @@ class Automation(unittest.TestCase):
         self.assertTrue(self.cli("timer", "install")["installed"])
         unit = self.home / "CONFIG_HOME/systemd/user" / (extras.UNIT + ".service")
         self.assertIn('extras.py" tick', unit.read_text())
-        self.assertIn('engine.py" update-all', unit.read_text())
+        self.assertNotIn('engine.py" update-all', unit.read_text())
+        self.assertIn("PATH=" + os.defpath, unit.read_text())
+        self.assertIn("XDG_STATE_HOME=" + str(self.home / "STATE_HOME"), unit.read_text())
+        updater = unit.with_name(extras.UPDATES + ".service")
+        self.assertIn('engine.py" update-all', updater.read_text())
         self.assertFalse(self.cli("timer", "remove")["installed"])
         self.assertFalse(unit.exists())
+        self.assertFalse(updater.exists())
 
     def test_parallel_ticks_submit_once(self):
         # Exercise actual subprocess boundaries with a queue stub and a shared state file.

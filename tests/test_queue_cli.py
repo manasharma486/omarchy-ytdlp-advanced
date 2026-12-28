@@ -72,6 +72,19 @@ with (home / "calls").open("a") as log:
     print(json.dumps([Path(sys.argv[0]).name, args[-1]]), file=log)
 if name == "flaky" and not (home / "retry-ok").exists():
     sys.exit("ERROR: offline")
+if name == "orphan":
+    import fcntl
+
+    # The helper inherits the lock, just as ffmpeg would inherit an open
+    # output. A retry cannot safely start until the last writer has exited.
+    writer = (home / "writer.lock").open("w")
+    fcntl.flock(writer, fcntl.LOCK_EX)
+    if os.fork():
+        os._exit(1)
+    deadline = time.monotonic() + 15
+    while home.exists() and not (home / "release-all").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    os._exit(0)
 if name == "archived":
     sys.exit()
 if name == "captions":
@@ -266,6 +279,39 @@ class QueueCLI(unittest.TestCase):
             self.wait_job(job_id, "completed")
         self.assertEqual(len((self.home / "calls").read_text().splitlines()), 4)
 
+    def test_live_slot_is_independent_of_normal_concurrency(self):
+        self.cli("settings", "--options", '{"concurrency":1}')
+        regular = self.add("regular")
+        self.wait_job(regular, "running", 42.5)
+        waiting = self.add("waiting")
+        live = self.add("live", live=True, wait_for_video=60)
+        second_live = self.add("second-live", live=True, wait_for_video=60)
+        self.wait_job(live, "running", 42.5)
+        self.assertEqual({j["id"]: j["status"] for j in self.cli("list")}, {
+            regular: "running", waiting: "queued", live: "running", second_live: "queued",
+        })
+        (self.home / "live").touch()
+        self.wait_job(live, "completed")
+        self.wait_job(second_live, "running", 42.5)
+        self.wait_job(waiting, "queued")
+        (self.home / "regular").touch()
+        self.wait_job(waiting, "running", 42.5)
+        self.wait_job(second_live, "running", 42.5)
+
+    def test_failed_downloader_does_not_leave_orphaned_writer(self):
+        job_id = self.add("orphan")
+        self.wait_job(job_id, "failed")
+        with (self.home / "writer.lock").open() as writer:
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        self.fail("Downloader failed but its child still holds the output lock")
+                    time.sleep(0.02)
+
     def test_failure_and_retry(self):
         job_id = self.add("flaky")
         self.assertIn("offline", self.wait_job(job_id, "failed")["error"])
@@ -279,7 +325,7 @@ class QueueCLI(unittest.TestCase):
         archived = self.add("archived", archive=str(self.home / "archive.txt"))
         captions = self.add("captions", mode="transcript", dest=str(self.home))
         skipped = self.wait_job(archived, "completed")
-        self.assertEqual(skipped["message"], "Already downloaded")
+        self.assertEqual(skipped["message"], "No new items (archived or filtered)")
         self.assertFalse(skipped["path"])
         transcript = self.wait_job(captions, "completed")
         self.assertEqual(Path(transcript["path"]).read_text(), "Transcript\n")

@@ -78,7 +78,7 @@ def _status(job, status):
 
 def _reset(job):
     _status(job, "queued")
-    job.update(progress=0, path="", error="", message="", bytes=0, item=0, count=0, finished=0)
+    job.update(progress=0, paths=[], path="", error="", message="", bytes=0, item=0, count=0, finished=0)
 
 
 def _command(db, command, url=None, options=None, job_id=None, direction=None):
@@ -189,7 +189,7 @@ class Download:
         self.error = ""
         self.stopping = None
         self.job = job
-        job.update(status="running", phase="starting", started=time.time())
+        job.update(status="running", phase="starting", started=time.time(), title="", paths=[], path="")
         self.proc = subprocess.Popen([exe, *args], start_new_session=True,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT)
@@ -199,7 +199,7 @@ class Download:
     def _line(self, line):
         job = self.job
         key, _, raw = line.partition(":")
-        if key == "ERROR":
+        if key == "ERROR" or line.startswith("yt-dlp: error:"):
             self.error = re.sub(r'https?://\S+', '[URL]', raw.strip())[:500]
         if not key.startswith("MADN_"):
             return
@@ -217,15 +217,18 @@ class Download:
                        progress=min(100, float(match[0])) if match else 0,
                        bytes=_number(size), speed_bps=_number(bps))
         elif key == "MADN_TITLE" and isinstance(value, str):
-            job["title"] = value
+            job.update(title=value, phase="downloading")
         elif key == "MADN_ITEM" and isinstance(value, list) and len(value) == 2:
             job.update(item=_number(value[0]), count=_number(value[1]))
         elif key == "MADN_PATH" and isinstance(value, str):
             job["path"] = value
+            if len(job["paths"]) < 2000:
+                job["paths"].append(value)
         elif key in ("MADN_SUBS", "MADN_THUMB") and isinstance(value, list):
             self.paths.extend(p for p in value if isinstance(p, str) and p)
             if self.paths:
                 job["path"] = self.paths[-1]
+                job["paths"] = self.paths[:2000]
 
     def tick(self, cancelled):
         job = self.job
@@ -239,7 +242,15 @@ class Download:
             _signal(job, signal.SIGKILL)
         # Read after checking for exit, so a final path written just before
         # exit is still consumed if it arrived between two ticks.
-        code = self.proc.poll()
+        if (job["options"].get("live") and job["phase"] == "starting"
+                and time.time() - job["started"] > 3600):
+            raise ValueError("Recording did not start within one hour")
+        if self.proc.returncode is None and os.waitid(
+                os.P_PID, self.proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+            # The zombie still owns its PID, so any surviving helpers are ours.
+            _signal(job, signal.SIGKILL)
+            self.proc.wait()
+        code = self.proc.returncode
         for _ in range(16):
             data = self.proc.stdout.read(65536)
             if not data:
@@ -262,12 +273,13 @@ class Download:
         if code and not reached_limit:
             raise ValueError(self.error or f"yt-dlp exited with status {code}")
         if job["options"].get("archive") and not job["path"] and not job["title"]:
-            job["message"] = "Already downloaded"
+            job["message"] = "No new items (archived or filtered)"
         elif self.mode == "transcript":
             from captions import finish_transcripts
             with warnings.catch_warnings(record=True) as messages:
                 warnings.simplefilter("always")
-                job["path"] = finish_transcripts(job["options"], job["started"], self.paths)[-1]
+                outputs = finish_transcripts(job["options"], job["started"], self.paths)
+                job.update(path=outputs[-1], paths=outputs[:2000])
             job["message"] = " ".join(str(w.message) for w in messages)
         elif self.mode in ("subtitles", "thumbnail", "metadata"):
             if not job["path"] or not Path(job["path"]).is_file():
@@ -285,30 +297,52 @@ def _claim(lock):
         return False
 
 
+def _stop(child):
+    if child.proc.returncode is None:
+        _signal(child.job, signal.SIGKILL)
+        child.proc.wait()
+    child.proc.stdout.close()
+
+
+def _recover(job):
+    _signal(job, signal.SIGKILL)
+    leader = job.get("pid")
+    if type(leader) is not int or leader <= 1 or not job.get("start_ticks"):
+        return
+    # If the worker and downloader both died, helpers may still own the session.
+    if Path(f"/proc/{leader}").exists():
+        return
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+            if (int(fields[2]) == leader == int(fields[3])
+                    and int(fields[19]) >= int(job["start_ticks"])
+                    and stat.stat().st_uid == os.getuid()
+                    and not Path(f"/proc/{leader}").exists()):
+                os.killpg(leader, signal.SIGKILL)
+                return
+        except (OSError, IndexError, ValueError):
+            continue
+
+
 def _worker(db, lock):
     if not _claim(lock):
         return {"started": False}
-    active = {}
-    last_flush = 0
+    active, finished = {}, {}
+    last_flush, delay = 0, .1
     try:
         while True:
-            with db:
-                db.execute("BEGIN IMMEDIATE")
+            started = {}
+            try:
+                # Drain outputs and convert transcripts without holding a write lock.
                 rows = {j["id"]: j for _, j in _rows(db, active=True)}
-                limit = _concurrency(db)
-                flush = time.monotonic() - last_flush >= .5
-                if flush:
-                    last_flush = time.monotonic()
-                prune = False
                 for key, child in list(active.items()):
                     job = child.job
                     cancelled = rows.get(key, {}).get("status") != "running"
                     try:
                         done = child.tick(cancelled)
                     except Exception as exc:
-                        _signal(job, signal.SIGKILL)
-                        child.proc.wait()
-                        child.proc.stdout.close()
+                        _stop(child)
                         _status(job, "failed")
                         job["error"] = str(exc)
                         done = True
@@ -316,44 +350,66 @@ def _worker(db, lock):
                         del active[key]
                         job.pop("pid", None)
                         job.pop("start_ticks", None)
-                    if not cancelled and (flush or done) and job != rows[key]:
-                        _save(db, job)
-                        rows[key] = job
-                        prune |= done
+                        if not cancelled:
+                            finished[key] = job
 
-                for key, job in rows.items():
-                    if key in active:
-                        continue
-                    if job["status"] == "running":
-                        # Only the worker holding this lock can own live jobs.
-                        _signal(job, signal.SIGKILL)
-                        _status(job, "failed")
-                        job["error"] = "Worker interrupted. Retry to continue."
-                        job.pop("pid", None)
-                        job.pop("start_ticks", None)
-                    elif job["status"] == "queued" and len(active) < limit:
-                        # Keep the claim and Popen in one transaction with CLI transitions.
+                flush = time.monotonic() - last_flush >= .5
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    rows = {j["id"]: j for _, j in _rows(db, active=True)}
+                    limit = _concurrency(db)
+                    for key, job in rows.items():
+                        if job["status"] == "running":
+                            if key in finished:
+                                _save(db, finished[key])
+                            elif key in active:
+                                if flush and active[key].job != job:
+                                    _save(db, active[key].job)
+                            else:
+                                _recover(job)
+                                _status(job, "failed")
+                                job["error"] = "Worker interrupted. Retry to continue."
+                                job.pop("pid", None)
+                                job.pop("start_ticks", None)
+                                _save(db, job)
+                            continue
+                        if key in active:
+                            continue
+                        live = bool(job["options"].get("live"))
+                        used = sum(bool(c.job["options"].get("live")) == live
+                                   for c in (*active.values(), *started.values()))
+                        if used >= (1 if live else limit):
+                            continue
                         try:
-                            active[key] = Download(job)
+                            started[key] = Download(job)
                         except Exception as exc:
                             _status(job, "failed")
                             job["error"] = str(exc)
-                    else:
-                        continue
-                    _save(db, job)
-                    prune |= job["status"] == "failed"
-                if prune:
-                    _prune(db)
+                        _save(db, job)
+                    if finished or any(j["status"] == "failed" for j in rows.values()):
+                        _prune(db)
+                active.update(started)
+                finished.clear()
+                if flush:
+                    last_flush = time.monotonic()
+                delay = .1
                 if not active:
-                    # Release before commit. An add cannot sneak between check and release.
-                    fcntl.flock(lock, fcntl.LOCK_UN)
-                    return {"started": True}
-            time.sleep(.1)
+                    # Serialize the last check and handoff with concurrent add.
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        if next(_rows(db, active=True), None) is None:
+                            fcntl.flock(lock, fcntl.LOCK_UN)
+                            return {"started": True}
+            except sqlite3.OperationalError:
+                # Retry full or busy state storage without killing committed transfers.
+                for child in started.values():
+                    if child.job["id"] not in active:
+                        _stop(child)
+                delay = min(2, delay * 2)
+            time.sleep(delay)
     finally:
         for child in active.values():
-            _signal(child.job, signal.SIGKILL)
-            child.proc.wait()
-            child.proc.stdout.close()
+            _stop(child)
 
 
 def dispatch(command, **kwargs):
