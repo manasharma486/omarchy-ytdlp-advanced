@@ -177,7 +177,7 @@ with (home / 'released').open('a') as f:
             jobs._desktop_action(job, seen)
             jobs._desktop_action(job, seen)
             self.assertEqual(launch.call_count, 1)
-            self.assertEqual(launch.call_args.args[0], ["xdg-open", str(self.root)])
+            self.assertEqual(launch.call_args.args[0][-3:], ["--reveal", str(self.root), job["path"]])
             job["path"] = "/outside/name"
             jobs._desktop_action(job, set())
             self.assertEqual(launch.call_count, 1)

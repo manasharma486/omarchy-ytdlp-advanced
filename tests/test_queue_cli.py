@@ -393,8 +393,10 @@ def _save(db, job):
         self.assertEqual(len((self.home / "calls").read_text().splitlines()), 2)
 
     def test_transcript_conversion_does_not_lock_queue(self):
-        with (self.home / "captions.py").open("a") as module:
-            module.write("""
+        module = self.home / "captions.py"
+        before, marker, after = module.read_text().partition('if __name__ == "__main__":')
+        self.assertTrue(marker)
+        module.write_text(before + """
 import time
 original_finish = finish_transcripts
 def finish_transcripts(*args):
@@ -405,7 +407,7 @@ def finish_transcripts(*args):
             raise ValueError("Queue was blocked during conversion")
         time.sleep(.05)
     return original_finish(*args)
-""")
+""" + marker + after)
         job = self.add("captions", mode="transcript", dest=str(self.home))
         self.wait_marker("converting")
         self.assertEqual(self.cli("list")[0]["status"], "running")

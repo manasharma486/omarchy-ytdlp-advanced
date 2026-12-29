@@ -269,7 +269,7 @@ For a caption file alone, set **Mode → Subtitles**. For text, select **Transcr
 
 - **Subtitle source** offers human-made, auto-generated or both, with manual captions preferred when both exist.
 - **Languages** defaults to `en`. Use exact codes such as `en,hi` or `all` for all available languages except live chat.
-- **Subtitle format** offers SRT, VTT, ASS, LRC or the best available source format. Conversion requires FFmpeg. Transcript mode uses VTT internally. Missing languages require a different source choice or local transcription in Studio.
+- **Subtitle format** offers SRT, VTT, ASS, LRC or the best available source format. Conversion requires FFmpeg. Transcript mode uses VTT internally. [Conversion and file checks](WORKER.md#transcript-completion-and-file-checks) run separately with a five-minute deadline per job. Use a destination without symlinks for transcripts. Missing languages require a different source choice or local transcription in Studio.
 
 <details>
 <summary>View Subtitles · 2 screenshots</summary>

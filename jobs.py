@@ -12,10 +12,11 @@ import subprocess
 import sys
 import time
 import uuid
-import warnings
 from contextlib import closing
 
 BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+CAPTIONS_SCRIPT = Path(__file__).with_name("captions.py")
+TRANSCRIPT_SECONDS = 300
 STALL_SECONDS = 90
 IDLE_SECONDS = 10 * 60
 LONG_IDLE_SECONDS = 60 * 60
@@ -74,8 +75,19 @@ def _save(db, job):
 
 
 def _rows(db):
-    for pos, raw in db.execute(f"SELECT pos,data FROM jobs INDEXED BY jobs_order WHERE {_STATE} IS NOT NULL ORDER BY pos"):
-        yield pos, json.loads(raw)
+    # Never hold a reader lock across a yield. History consumers may stat files
+    # on an unavailable mount, while the worker must still be able to commit.
+    end = db.execute("SELECT max(pos) FROM jobs").fetchone()[0]
+    after = -1
+    while end is not None and after < end:
+        page = db.execute(f"SELECT pos,id FROM jobs WHERE pos>? AND pos<=? AND {_STATE} IS NOT NULL "
+                          "ORDER BY pos LIMIT 64", (after, end)).fetchall()
+        if not page:
+            return
+        for after, key in page:
+            row = db.execute("SELECT data FROM jobs WHERE id=?", (key,)).fetchone()
+            if row:
+                yield after, json.loads(row[0])
 
 
 def _has_work(db):
@@ -338,12 +350,13 @@ def _desktop_action(job, revealed):
     if action == "notify":
         args = ["notify-send", "Omarchy Downloads", "Download complete"]
     elif action == "folder":
-        folder = Path(job["path"]).resolve().parent
-        dest = Path(job["options"].get("dest") or Path.home() / "Downloads").resolve()
-        if not folder.is_relative_to(dest) or not folder.is_dir() or dest in revealed:
+        dest = Path(job["options"].get("dest") or Path.home() / "Downloads").absolute()
+        target = Path(job["path"])
+        if not target.is_relative_to(dest) or ".." in target.parts or dest in revealed:
             return
         revealed.add(dest)
-        args = ["xdg-open", str(folder)]
+        # resolve() and is_dir() can block too. Run both off the worker.
+        args = [sys.executable, "-I", "-S", __file__, "--reveal", str(dest), str(target)]
     else:
         return
     subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -476,6 +489,7 @@ class Download:
         self.paths = []
         self.buffer = b""
         self.error = ""
+        self.finishing = False
         self.stopping = None
         self.job = job
         job.update(status="running", phase="starting", started=time.time(), title="", paths=[], path="")
@@ -610,6 +624,63 @@ class Download:
             except ProcessLookupError:
                 pass
 
+    def _start_completion(self):
+        # A converter may block even opening a regular file on a remote mount.
+        # Never call into its filesystem or wait for it on the worker thread.
+        job = self.job
+        self.finishing = True
+        self.buffer = bytearray()
+        self.deadline = min(self.deadline, time.monotonic() + TRANSCRIPT_SECONDS)
+        request = {"mode": self.mode, "dest": job["options"].get("dest"), "started": job["started"],
+                   "paths": self.paths if self.mode == "transcript" else [job["path"]]}
+        # Avoid blocking on a full stdin pipe if the child never starts reading.
+        with os.fdopen(os.memfd_create("madn-completion"), "w+b") as payload:
+            payload.write(json.dumps(request, ensure_ascii=False).encode("utf8", "backslashreplace"))
+            payload.seek(0)
+            self.proc = subprocess.Popen(
+                [sys.executable, "-I", "-S", str(CAPTIONS_SCRIPT), "--finish-job"],
+                stdin=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+        os.set_blocking(self.proc.stdout.fileno(), False)
+        job.update(phase="processing", speed="", speed_bps=0, eta="",
+                   pid=self.proc.pid, start_ticks=_identity(self.proc.pid))
+
+    def _poll_completion(self, code):
+        if time.monotonic() >= self.deadline:
+            label = "Transcript conversion" if self.mode == "transcript" else "Output verification"
+            raise ValueError(f"{label} timed out. Retry to continue.")
+        chunk = self.proc.stdout.read(65537 - len(self.buffer))
+        if chunk:
+            self.buffer.extend(chunk)
+            if len(self.buffer) > 65536:
+                raise ValueError("Oversized completion response")
+        if code is None:
+            return False
+        if chunk:
+            return False  # Drain until EOF across ticks, even after exit.
+        self.proc.stdout.close()
+        if code:
+            raise ValueError(f"File processing exited with status {code}")
+        try:
+            result = json.loads(self.buffer)
+        except (ValueError, RecursionError):
+            raise ValueError("Invalid completion response") from None
+        if not isinstance(result, dict) or set(result) - {"error", "indices", "message"}:
+            raise ValueError("Invalid completion response")
+        if isinstance(result.get("error"), str) and result["error"]:
+            raise ValueError(result["error"][:1024])
+        indices = result.get("indices")
+        message = result.get("message", "")
+        count = len(self.paths) if self.mode == "transcript" else 1
+        if (not isinstance(indices, list) or not 0 < len(indices) <= count
+                or any(type(i) is not int or not 0 <= i < count for i in indices)
+                or len(set(indices)) != len(indices) or not isinstance(message, str)):
+            raise ValueError("Invalid completion response")
+        if self.mode == "transcript":
+            outputs = [str(Path(self.paths[i]).with_suffix(".txt")) for i in indices]
+            self.job.update(path=outputs[-1], paths=outputs, message=message[:1024])
+        return self._complete()
+
     def tick(self, cancelled):
         job = self.job
         if self.inhibitor and self.inhibitor.poll() is not None:
@@ -623,7 +694,8 @@ class Download:
             # Keep the leader unreaped while signalling its group to avoid PID reuse.
             if time.monotonic() - self.stopping < .75:
                 return False
-            self.signal_group(signal.SIGKILL)
+            _stop(self)
+            return True
         # Read after checking for exit, so a final path written just before
         # exit is still consumed if it arrived between two ticks.
         if self.proc.returncode is None and os.waitid(
@@ -632,6 +704,8 @@ class Download:
             self.signal_group(signal.SIGKILL)
             self.proc.wait()
         code = self.proc.returncode
+        if self.finishing:
+            return self._poll_completion(code)
         for _ in range(16):
             data = self.proc.stdout.read(65536)
             if not data:
@@ -644,21 +718,16 @@ class Download:
             # Busy stdout must not starve the watchdog. An exited process can
             # have more than one tick of buffered output to drain.
             if code is not None:
-                if cancelled or time.monotonic() >= self.deadline:
+                if time.monotonic() >= self.deadline:
                     self.proc.stdout.close()
-                    if cancelled:
-                        return True
                     raise ValueError("Download output exceeded the maximum runtime")
                 return False
         if code is None:
-            if not cancelled:
-                self.watchdog()
+            self.watchdog()
             return False
         self.proc.stdout.close()
         if self.buffer:
             self._line(self.buffer.decode("utf-8", "replace").strip())
-        if cancelled:
-            return True
         # yt-dlp uses exit 101 when --max-downloads deliberately stops a playlist.
         reached_limit = code == 101 and job["options"].get("max_downloads") and job["path"]
         if code and not reached_limit:
@@ -669,16 +738,13 @@ class Download:
             raise ValueError(self.error or f"yt-dlp exited with status {code}")
         if job["options"].get("archive") and not job["path"] and not job["title"]:
             job["message"] = "No new items (archived or filtered)"
-        elif self.mode == "transcript":
-            from captions import finish_transcripts
-            with warnings.catch_warnings(record=True) as messages:
-                warnings.simplefilter("always")
-                outputs = finish_transcripts(job["options"], job["started"], self.paths)
-                job.update(path=outputs[-1], paths=outputs[:MAX_PATHS])
-            job["message"] = " ".join(str(w.message) for w in messages)
-        elif self.mode in ("subtitles", "thumbnail", "metadata"):
-            if not job["path"] or not Path(job["path"]).is_file():
-                raise ValueError(f"No matching {self.mode} found")
+        elif self.mode in ("transcript", "subtitles", "thumbnail", "metadata"):
+            self._start_completion()
+            return False
+        return self._complete()
+
+    def _complete(self):
+        job = self.job
         _status(job, "completed")
         if job.get("recovery") and job["message"].startswith("Stalled transfer."):
             job["message"] = "Transfer recovered."
@@ -738,13 +804,17 @@ def _worker(db, lock):
         while True:
             started = {}
             try:
-                # Drain outputs and convert transcripts without holding a write lock.
+                # Poll downloader and completion children without holding a write lock.
+                transitioned = set()
                 running = {key for key, in db.execute(f"SELECT id FROM jobs WHERE {_STATE}='running'")}
                 for key, child in list(active.items()):
                     job = child.job
                     cancelled = key not in running
                     try:
+                        previous = child.proc
                         done = child.tick(cancelled)
+                        if child.proc is not previous:
+                            transitioned.add(key)
                     except Stalled as stalled:
                         _stop(child)
                         _status(job, "queued")
@@ -783,7 +853,7 @@ def _worker(db, lock):
                                 _save(db, finished[key])
                                 committed.append(finished[key])
                             elif key in active:
-                                if flush and active[key].job != _get(db, key):
+                                if key in transitioned or (flush and active[key].job != _get(db, key)):
                                     _save(db, active[key].job)
                             else:
                                 job = _get(db, key)
@@ -861,3 +931,12 @@ def dispatch(command, **kwargs):
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
             return result
+
+
+if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--reveal":
+    signal.alarm(15)
+    destination = Path(sys.argv[2]).resolve(strict=True)
+    folder = Path(sys.argv[3]).resolve(strict=True).parent
+    if folder.is_relative_to(destination) and folder.is_dir():
+        signal.alarm(0)  # Do not pass the lookup timer to the file manager.
+        os.execlp("xdg-open", "xdg-open", str(folder))

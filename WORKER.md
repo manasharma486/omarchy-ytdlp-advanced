@@ -28,6 +28,14 @@ The worker stops the stalled process group, waits five seconds, then tries alter
 
 Each downloader uses a separate hidden temporary folder under the destination to keep sparse aria2c files apart from native partials. Switching can require downloading from the beginning. Interrupted partials may remain in `.madn-<job-id>-aria2` or `.madn-<job-id>-native` after a switch. On successful recovery the worker removes abandoned partials from the previous downloader’s own scratch folder. Check the queue before removing other partial files.
 
+## Transcript completion and file checks
+
+After the downloader exits, a separate process converts transcripts or checks standalone subtitle, metadata and thumbnail outputs. Other queue slots keep running. The worker limits this phase to five minutes per job, including all files in a playlist, or the remaining attempt time if shorter. A timeout fails the job and frees the slot. Pause or cancel stops conversion. Resume or retry can reuse an identical TXT file already written before interruption.
+
+Use regular subtitle files in real directories under the selected destination. Linked files and linked directories, named pipes and other special files are refused. Each subtitle and each rendered transcript is limited to 32 MiB. A single subtitle block can contain up to 262,144 characters. The converter has a 512 MiB address-space limit. For particularly large playlists, split the job into smaller ranges.
+
+TXT files appear only after a complete write. A differing existing file is preserved. On filesystems without unnamed temporary files, a forced stop may leave a private hidden `.transcript-*` staging file. The subtitle source remains available.
+
 ## Desktop actions
 
 - `inhibit_sleep` asks systemd-logind to block sleep while the worker runs that job. The request ends on completion, cancellation, pause or worker exit. It cannot override system policy. If the inhibitor is unavailable the download continues.
