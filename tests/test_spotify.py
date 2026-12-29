@@ -455,6 +455,18 @@ class Files(Base):
         self.assertMinimal(result)
         self.assertNotIn("QZAAA", json.dumps(result))
 
+    def test_csv_header_fields(self):
+        exportify = '"Track URI","Track Name","Album Name","Artist Name(s)","Release Date","Duration (ms)"\n"x"'
+        self.assertEqual(spotify.csv_fields(exportify), {"spotify_id", "title", "artists", "duration_ms"})
+        self.assertEqual(spotify.csv_fields("Song;Artists;Length\r\nKite Song;A, B;3:30"), {"title", "artists", "duration"})
+        self.assertEqual(spotify.csv_fields("title\tid\nA\tB"), {"title", "spotify_id"})
+        for text in ("", "\n", "a,b,c\n1,2,3", '"Track Name\nTrack URI', "\0\0\0", "Track Name" * 9000):
+            with self.subTest(text=text[:20]):
+                self.assertFalse({"title", "spotify_id"} <= spotify.csv_fields(text))
+        # The header the listing recognises is the header the importer reads.
+        self.assertEqual(spotify.read_csv(exportify + ',"T","","A;B","","1000"\n')[1],
+                         [{"title": "T", "artists": ["A", "B"], "duration_ms": 1000, "spotify_id": ""}])
+
     def test_simple_csv_durations(self):
         result = spotify.read_file(self.copy("spotify_simple.csv"))
         self.assertEqual([(t["title"], t["artists"], t["duration_ms"]) for t in result["tracks"]], [

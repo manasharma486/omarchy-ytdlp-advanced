@@ -603,6 +603,184 @@ class ExportTests(TransferCase):
         self.assertEqual(sorted(p.name for p in out.iterdir()), ["a.csv", "child", "dangling.csv", "link.csv"])
 
 
+class ExportsTests(TransferCase):
+    def setUp(self):
+        super().setUp()
+        for name in ("XDG_CONFIG_HOME", "XDG_DOWNLOAD_DIR"):
+            os.environ.pop(name, None)
+        self.folder = self.root / "home" / "Downloads"
+        self.folder.mkdir()
+        self.clock = 1_700_000_000
+
+    def put(self, name, body=None, age=0, folder=None):
+        path = (folder or self.folder) / name
+        data = HEADER + line("Alpha") + line("Beta") if body is None else body
+        path.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+        os.utime(path, (self.clock - age, self.clock - age))
+        return path
+
+    def names(self, **request):
+        return [item["name"] for item in self.done(action="exports", **request)["exports"]]
+
+    def test_lists_playlist_exports_newest_first(self):
+        self.put("old.csv", age=500)
+        new = self.put("new.CSV", "\ufeff" + HEADER + line("Alpha") + ",Nobody,1,\n", age=5)
+        self.put("middle.csv", '"Track URI";"Track Name"\n"spotify:track:' + "A" * 22 + '";"Alpha"\n', age=50)
+        result = self.done(action="exports")
+        self.assertEqual(result["folder"], str(self.folder))
+        self.assertEqual(result["exports"], [
+            {"path": str(new), "name": "new.CSV", "modified": self.clock - 5, "tracks": 1},
+            {"path": str(self.folder / "middle.csv"), "name": "middle.csv", "modified": self.clock - 50, "tracks": 1},
+            {"path": str(self.folder / "old.csv"), "name": "old.csv", "modified": self.clock - 500, "tracks": 2},
+        ])
+        self.assertFalse(self.state.exists())  # listing needs and creates no state
+        # A listed path is accepted by the importer as it is.
+        self.assertEqual(self.done(action="import", own=True, source={"kind": "file", "value": str(new)})["count"], 1)
+
+    def test_since_filter(self):
+        self.put("old.csv", age=500)
+        self.put("edge.csv", age=100)
+        self.put("new.csv", age=5)
+        self.assertEqual(self.names(since=self.clock - 100), ["new.csv", "edge.csv"])
+        self.assertEqual(self.names(since=self.clock - 99.5), ["new.csv"])
+        self.assertEqual(self.names(since=self.clock + 1), [])
+        self.assertEqual(self.names(since=0), ["new.csv", "edge.csv", "old.csv"])
+        for bad in ("1", None, True, -1, [1], float("inf"), 1e12):
+            with self.subTest(since=bad):
+                self.assertIn("since", self.expect_error(action="exports", since=bad))
+
+    def test_only_regular_csv_files_at_the_top_level(self):
+        real = self.put("real.csv")
+        (self.folder / "link.csv").symlink_to(real)
+        (self.folder / "dangling.csv").symlink_to(self.folder / "absent.csv")
+        (self.folder / "folder.csv").mkdir()
+        self.put("inside.csv", folder=self.folder / "folder.csv")
+        (self.folder / "deep").mkdir()
+        self.put("nested.csv", folder=self.folder / "deep")
+        os.mkfifo(self.folder / "pipe.csv")
+        self.put("list.txt")
+        self.put("list.csv.part")
+        self.put("list.json", '[{"title": "Alpha", "id": "' + "A" * 22 + '"}]')
+        self.put(".hidden.csv")
+        self.put("line\nbreak.csv")
+        self.put("outside.csv", folder=self.root / "home")
+        self.assertEqual(self.names(), ["real.csv"])
+
+    def test_wrong_headers_and_garbage_are_skipped_silently(self):
+        self.put("good.csv")
+        self.put("no-id.csv", "Track Name,Artist Name(s)\nAlpha,Ann\n")
+        self.put("no-title.csv", "Track URI,Artist Name(s)\nspotify:track:" + "A" * 22 + ",Ann\n")
+        self.put("contacts.csv", "Name,ID\nAnn,17\nBob,18\n")  # the right columns, but no Spotify ID in them
+        self.put("header-only.csv", HEADER)
+        self.put("empty.csv", "")
+        self.put("binary.csv", bytes(range(256)) * 40)
+        self.put("nul.csv", HEADER.encode() + b"\0" + line("Alpha").encode())
+        self.put("latin.csv", HEADER.encode() + "Caf\xe9,Ann,1,spotify:track:".encode("latin-1") + b"A" * 22 + b"\n")
+        self.put("quote.csv", HEADER + '"Alpha,Ann,1,spotify:track:' + "A" * 22 + "\n" + "x" * 200000 + "\n")
+        self.put("unreadable.csv").chmod(0)
+        events, code = self.call(action="exports")
+        self.assertEqual((code, len(events)), (0, 1))
+        self.assertEqual([item["name"] for item in events[0]["exports"]], ["good.csv"])
+
+    def test_oversized_files_are_never_opened(self):
+        self.put("good.csv", age=10)
+        big = self.put("big.csv", HEADER + line("Alpha") * 40)
+        with mock.patch.object(spotify, "MAX_FILE", big.stat().st_size - 1):
+            self.assertEqual(self.names(), ["good.csv"])
+        with mock.patch.object(spotify, "MAX_FILE", big.stat().st_size):
+            self.assertEqual(self.names(), ["big.csv", "good.csv"])
+        # Growing after the directory listing is caught by the bounded read as well.
+        with mock.patch.object(spotify, "MAX_FILE", big.stat().st_size), mock.patch.object(os, "fstat") as check:
+            check.return_value.st_size, check.return_value.st_mode = 1, big.stat().st_mode
+            check.return_value.st_mtime = self.clock
+            big.write_bytes(big.read_bytes() + line("Beta").encode())
+            os.utime(self.folder / "good.csv", (self.clock, self.clock))
+            self.assertEqual(self.names(), ["good.csv"])
+
+    def test_only_a_prefix_of_other_csv_files_is_read(self):
+        self.put("table.csv", "a,b\n" + "1,2\n" * 100000)
+        sizes = []
+        real = open
+
+        def spy(file, *args, **kwargs):
+            handle = real(file, *args, **kwargs)
+            if isinstance(file, int):
+                read = handle.read
+                handle = mock.Mock(wraps=handle, **{"read.side_effect": lambda size: sizes.append(size) or read(size),
+                                                    "fileno.side_effect": handle.fileno})
+                handle.__enter__ = lambda this: this
+                handle.__exit__ = lambda this, *exc: this.close()
+            return handle
+
+        with mock.patch("builtins.open", spy):
+            self.assertEqual(self.names(), [])
+        self.assertEqual(sizes, [transfer.EXPORT_PREFIX])
+
+    def test_caps_on_examined_and_returned_files(self):
+        for index in range(8):
+            self.put(f"list{index}.csv", age=index)
+        self.assertEqual(self.names(), [f"list{index}.csv" for index in range(transfer.EXPORT_LIMIT)])
+        self.assertEqual(transfer.EXPORT_LIMIT, 5)
+        self.assertEqual(transfer.EXPORT_SCAN, 50)
+        for index in range(4):
+            self.put(f"table{index}.csv", "a,b\n1,2\n", age=-1 - index)
+        with mock.patch.object(transfer, "EXPORT_SCAN", 5), mock.patch.object(
+                transfer, "read_export", wraps=transfer.read_export) as read:
+            self.assertEqual(self.names(), ["list0.csv"])  # four newer tables use up the scan
+        self.assertEqual(read.call_count, 5)
+
+    def test_full_reads_share_one_budget_per_listing(self):
+        self.assertEqual(transfer.EXPORT_BYTES, 4 * transfer.spotify.MAX_FILE)
+        for index in range(4):
+            self.put(f"list{index}.csv", age=index)
+        size = (self.folder / "list0.csv").stat().st_size
+        with mock.patch.object(transfer, "EXPORT_BYTES", 2 * size):
+            self.assertEqual(self.names(), ["list0.csv", "list1.csv"])  # the third no longer fits
+        # A recognised header without one Spotify ID is read in full, so it counts as well.
+        self.put("newest.csv", HEADER + "local,none\n", age=-1)
+        with mock.patch.object(transfer, "EXPORT_BYTES", 2 * size):
+            self.assertEqual(self.names(), ["list0.csv"])
+
+    def test_download_folder_follows_the_desktop_setting(self):
+        self.put("default.csv")
+        other = self.root / "home" / "Mine \"x\""
+        other.mkdir()
+        self.put("other.csv", folder=other)
+        config = self.root / "home" / ".config"
+        config.mkdir()
+        (config / "user-dirs.dirs").write_text('# comment\nXDG_MUSIC_DIR="$HOME/Music"\nXDG_DOWNLOAD_DIR="$HOME/Mine \\"x\\""\n')
+        self.assertEqual(self.done(action="exports")["folder"], str(other))
+        self.assertEqual(self.names(), ["other.csv"])
+        elsewhere = self.root / "conf"
+        elsewhere.mkdir()
+        (elsewhere / "user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="{self.root}/out"\n')
+        self.put("out.csv", folder=self.root / "out")
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(elsewhere)}):
+            self.assertEqual(self.names(), ["out.csv"])
+        # The home folder itself, a relative value or no folder at all: ~/Downloads, or an empty list.
+        for value in ('"$HOME"', '"$HOME/"', '"relative"', "unquoted"):
+            (config / "user-dirs.dirs").write_text(f"XDG_DOWNLOAD_DIR={value}\n")
+            with self.subTest(value=value):
+                self.assertEqual(self.names(), ["default.csv"])
+        (config / "user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/absent"\n')
+        self.assertEqual(self.done(action="exports"), {"event": "done", "folder": str(self.root / "home" / "absent"),
+                                                       "exports": []})
+
+    def test_cancel_and_cli(self):
+        self.put("list.csv")
+        events, code = self.call(cancelled=lambda: True, action="exports")
+        self.assertEqual((events, code), ([{"event": "cancelled"}], 0))
+        env = {"HOME": self.env["HOME"], "XDG_STATE_HOME": self.env["XDG_STATE_HOME"], "PATH": os.defpath,
+               "PYTHONDONTWRITEBYTECODE": "1"}
+        request = json.dumps({"action": "exports", "since": self.clock, "panel": True}).encode()
+        result = subprocess.run([sys.executable, str(ROOT / "transfer.py")], input=request, capture_output=True,
+                                env=env, timeout=30)
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        lines = result.stdout.decode().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual([item["name"] for item in json.loads(lines[0])["exports"]], ["list.csv"])
+
+
 class ProtocolTests(TransferCase):
     def test_bad_requests(self):
         self.assertEqual(self.expect_error(action="download"), "Unknown action")
@@ -615,6 +793,13 @@ class ProtocolTests(TransferCase):
         for word in ("import jobs", "import batch", "import download", "import engine", "subprocess", "yt_dlp",
                      "yt-dlp", "enqueue"):
             self.assertNotIn(word, source)
+        self.assertEqual(set(transfer.ACTIONS), {"status", "import", "show", "match", "select", "export", "exports"})
+        # Listing exports reads local files only: nothing in it reaches the search or Spotify.
+        listing = source[source.index("def download_dir():"):source.index("ACTIONS = {")]
+        for word in ("spotify.fetch", "matcher(", "ytmusic", "urllib", "socket", "save(", "state_dir("):
+            self.assertNotIn(word, listing)
+        self.assertEqual(listing.count("os.O_NOFOLLOW"), 1)
+        self.assertIn("follow_symlinks=False", listing)
 
     def cli(self, payload, script=str(ROOT / "transfer.py")):
         env = {**os.environ, **self.env, "PYTHONDONTWRITEBYTECODE": "1"}

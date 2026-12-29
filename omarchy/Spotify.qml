@@ -10,6 +10,8 @@ import qs.Ui
 // Spotify Import: reads track metadata from the user's own playlist, finds
 // matching YouTube Music songs, and hands matched links to the download queue
 // via toolbox.py. Flagged rows stay available for review and manual selection.
+// A playlist exported as CSV with Exportify is picked up from the download
+// folder: transfer.py lists it, and the import is the ordinary file import.
 ColumnLayout {
   id: root
   required property var catalog
@@ -72,6 +74,23 @@ ColumnLayout {
   property int queueSkipped: 0
   property int queueToken: 0
 
+  // Exportify pickup. Nothing here runs unless the pane is visible, and the
+  // download folder is listed only once when the pane opens and then every
+  // two seconds while `watching`.
+  property bool watching: false
+  property double watchSince: 0   // epoch seconds of the click on "Open Exportify"
+  property double watchUntil: 0   // epoch milliseconds; watching gives up here
+  property var watchSeen: null    // newest export of the last poll; taken once it stops changing
+  property var foundExport: null  // {path, name}: waiting for the ownership confirmation or for running work
+  property string watchNote: ""
+  property var recentExports: []
+  property int scanToken: 0
+  readonly property string watchText: {
+    if (foundExport) return root.own ? root.catalog.t("spotify.exportifyQueued").arg(foundExport.name)
+      : root.catalog.t("spotify.exportifyFound").arg(foundExport.name)
+    return watching ? root.catalog.t("spotify.exportifyWatching") : watchNote
+  }
+
   readonly property int reviewCount: counts.uncertain + counts.missing + counts.error
   readonly property bool busy: transfer.running || queuer.running || settling || pending.length > 0
   readonly property bool activeWork: (transfer.running && operation !== "status")
@@ -98,6 +117,11 @@ ColumnLayout {
       return
     }
     const target = String(url || "").trim()
+    // A link from the composer is its own request: it must not confirm an export that is waiting.
+    watching = false
+    watchSeen = null
+    foundExport = null
+    watchNote = ""
     fromFile = false
     link.text = target
     lastError = ""
@@ -124,6 +148,108 @@ ColumnLayout {
       setupError = root.catalog.t("spotify.credentialsHint")
     }
   }
+
+  function openExportify() {
+    Qt.openUrlExternally("https://exportify.app/")
+    watchSince = Math.floor(Date.now() / 1000)
+    watchUntil = Date.now() + 600000
+    watchSeen = null
+    foundExport = null
+    watchNote = ""
+    watching = true
+    scanExports()
+  }
+  function stopWatching() {
+    watching = false
+    watchSeen = null
+    foundExport = null
+    watchNote = ""
+    scanExports()
+  }
+  // Ends the watch, or drops an export still waiting for its confirmation,
+  // once the ten minutes are over. True when something ended.
+  function watchExpired() {
+    if (Date.now() <= watchUntil || (!watching && !foundExport)) return false
+    if (watching) watchNote = root.catalog.t("spotify.exportifyTimeout")
+    watching = false
+    watchSeen = null
+    foundExport = null
+    return true
+  }
+  function watchTick() {
+    watchExpired()
+    scanExports()
+  }
+  // One listing of the download folder: exports since the click while
+  // watching, otherwise those of the last seven days.
+  function scanExports() {
+    if (scanner.running || !visible) return
+    watchExpired()
+    scanToken += 1
+    scanner.token = scanToken
+    scanner.watched = watching
+    scanner.output = ""
+    scanner.gotOutput = false
+    scanner.exited = false
+    const request = {action: "exports", since: watching ? watchSince : Math.floor(Date.now() / 1000) - 604800, panel: true}
+    scanner.payload = JSON.stringify(request)
+    scanner.stdinEnabled = true
+    scanner.running = true
+  }
+  function scanned(finished) {
+    if (finished !== scanToken || !scanner.exited || !scanner.gotOutput) return
+    const raw = scanner.output
+    scanner.output = ""
+    scanner.gotOutput = false
+    let data = null
+    if (raw.length > 0 && raw.length < 65536) {
+      try { data = JSON.parse(raw) }
+      catch (e) { data = null }
+    }
+    const found = []
+    for (const item of (data && data.event === "done" && Array.isArray(data.exports) ? data.exports.slice(0, 5) : [])) {
+      const path = String(item?.path || ""), name = String(item?.name || "")
+      if (path.charAt(0) !== "/" || path.length > 4096 || name === "" || name.length > 255
+          || name.includes("/") || !path.endsWith("/" + name)) continue
+      found.push({path: path, name: name, modified: Number(item.modified) || 0, tracks: Number(item.tracks) || 0})
+    }
+    if (watchExpired() || scanner.watched !== watching) {
+      // Watching started, stopped or ran out while this listing ran: list again for the current mode.
+      scanExports()
+    } else if (!watching) {
+      recentExports = found.slice(0, 3)
+    } else if (found.length === 0) {
+      watchSeen = null
+    } else if (watchSeen && watchSeen.path === found[0].path && watchSeen.modified === found[0].modified
+        && watchSeen.tracks === found[0].tracks) {
+      // Seen twice and unchanged: the browser has finished writing it.
+      watching = false
+      watchSeen = null
+      foundExport = found[0]
+      watchUntil = Date.now() + 600000  // the found export waits this long for the confirmation
+      takeExport()
+    } else {
+      watchSeen = found[0]
+    }
+  }
+  // Imports the export found by watching as soon as the playlist is confirmed
+  // as the user's own and no other request is running.
+  function takeExport() {
+    if (watchExpired()) { scanExports(); return }
+    if (!foundExport || !own || busy) return
+    const path = foundExport.path
+    foundExport = null
+    importExport(path)
+  }
+  // The same request, checks and automatic steps as the Import button.
+  function importExport(path) {
+    if (busy || !own || String(path).charAt(0) !== "/") return
+    fromFile = true
+    file.text = String(path)
+    startPrimary()
+  }
+  onOwnChanged: takeExport()
+  onBusyChanged: if (!busy && foundExport) Qt.callLater(root.takeExport)
 
   function showReview() {
     if (filter !== "review") {
@@ -604,13 +730,21 @@ ColumnLayout {
   }
 
   onVisibleChanged: {
-    if (visible) { if (!busy) queue({action: "status"}) }
+    if (visible) { if (!busy) queue({action: "status"}); scanExports() }
     else { clientId.text = ""; clientSecret.text = "" }
   }
-  Component.onCompleted: if (visible && !busy) queue({action: "status"})
+  Component.onCompleted: if (visible) { if (!busy) queue({action: "status"}); scanExports() }
   Component.onDestruction: {
     transfer.running = false
     queuer.running = false
+    scanner.running = false
+  }
+
+  Timer {
+    interval: 2000
+    repeat: true
+    running: root.watching && root.visible
+    onTriggered: root.watchTick()
   }
 
   ListModel { id: rowsModel }
@@ -659,6 +793,33 @@ ColumnLayout {
       queuer.exited = true
       const finished = queuer.token
       Qt.callLater(() => root.settleQueue(finished))
+    }
+  }
+
+  // Lists playlist CSV exports in the download folder; one short run per listing.
+  Process {
+    id: scanner
+    property string payload
+    property string output
+    property int token
+    property bool watched
+    property bool gotOutput
+    property bool exited
+    command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("../transfer.py")).replace(/^file:\/\//, ""))]
+    onStarted: { write(payload); payload = ""; stdinEnabled = false }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        scanner.output = text
+        scanner.gotOutput = true
+        const finished = scanner.token
+        Qt.callLater(() => root.scanned(finished))
+      }
+    }
+    onExited: {
+      scanner.exited = true
+      const finished = scanner.token
+      Qt.callLater(() => root.scanned(finished))
     }
   }
 
@@ -793,6 +954,63 @@ ColumnLayout {
     Action {
       text: "×"
       onClicked: root.pendingAuthUrls = []
+    }
+  }
+
+  ColumnLayout {
+    Layout.fillWidth: true
+    visible: root.session === "" || root.showMore || root.watching || !!root.foundExport || root.watchNote !== ""
+    spacing: Style.space(4)
+    Label { text: root.catalog.t("spotify.exportifyHint"); wrapMode: Text.Wrap; opacity: 0.75 }
+    RowLayout {
+      Layout.fillWidth: true
+      Action {
+        text: root.catalog.t("spotify.exportifyOpen")
+        onClicked: root.openExportify()
+      }
+      Action {
+        visible: root.watching || !!root.foundExport
+        text: root.catalog.t("spotify.exportifyStop")
+        onClicked: root.stopWatching()
+      }
+      Label {
+        visible: root.watchText !== ""
+        text: root.watchText
+        wrapMode: Text.Wrap
+        maximumLineCount: 2
+        opacity: 0.85
+      }
+    }
+    Label {
+      visible: root.recentExports.length > 0
+      text: root.catalog.t("spotify.exportifyRecent")
+      font.bold: true
+    }
+    Repeater {
+      model: root.recentExports
+      delegate: RowLayout {
+        id: recent
+        required property var modelData
+        Layout.fillWidth: true
+        Label { text: String(recent.modelData.name) }
+        Label {
+          Layout.fillWidth: false
+          opacity: 0.75
+          text: [root.catalog.t("spotify.exportifyRow").arg(Number(recent.modelData.tracks) || 0),
+            root.when(recent.modelData.modified)].filter(part => part !== "").join(" · ")
+        }
+        Action {
+          enabled: !root.busy && root.own
+          text: root.catalog.t("spotify.import")
+          onClicked: root.importExport(String(recent.modelData.path))
+        }
+      }
+    }
+    Label {
+      visible: !root.own && root.recentExports.length > 0 && !root.foundExport
+      text: root.catalog.t("spotify.ownHint")
+      wrapMode: Text.Wrap
+      opacity: 0.75
     }
   }
 

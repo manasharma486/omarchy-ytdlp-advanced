@@ -2,7 +2,9 @@
 
 Spotify Import turns the track list of your own Spotify playlist into a reviewed list of YouTube Music links. Open **Tools**, choose **Spotify Import**, confirm that the playlist is yours, then import, search, review and export. The same steps work from a terminal with `transfer.py`.
 
-It handles metadata and links only. It reads track titles, artist names, durations and Spotify IDs, searches YouTube Music song metadata and writes a CSV, JSON or link list. It never retrieves recordings, never calls yt-dlp, never adds anything to the download queue and does not bypass DRM. What you do with the exported links is a separate step that you start yourself.
+`transfer.py` handles metadata and links only. It reads track titles, artist names, durations and Spotify IDs, searches YouTube Music song metadata and writes a CSV, JSON or link list. It never retrieves recordings, never calls yt-dlp, never adds anything to the download queue and does not bypass DRM.
+
+The panel goes one step further. After a pasted Spotify link, **Import & Download**, **Import** of a file or a picked-up Exportify export, it imports the playlist, searches YouTube Music when the search is available and network lookups are on, and then hands the links of the confidently matched tracks to the download queue through `toolbox.py`, with your current download options. Uncertain, missing and failed rows are never queued on their own: they stay in **Needs review** until you choose a candidate or paste a link, and you queue them yourself. If your download options use a browser sign-in, a cookies file, a proxy, a referer or custom headers, nothing is queued until you confirm it with the button that names the number of tracks. **Cancel** stops the import, the search or the queueing.
 
 ## Your own playlists
 
@@ -19,11 +21,27 @@ Reading a playlist from a Spotify link uses the official Spotify Web API and nee
 - Rate limits are respected. A `Retry-After` of up to 30 seconds is waited out, at most five times. A longer wait stops the import and reports the time to wait. A stopped, cancelled or empty import leaves the previously saved playlist unchanged.
 - A URL import also needs `"network": true`. Without it nothing is contacted and the error points to the offline file import.
 
+## Exportify, without Spotify credentials
+
+[Exportify](https://exportify.app/) is a third-party web app that runs in your browser, signs in to Spotify there and saves a playlist as a CSV file. The plugin does not sign in to Spotify for this route and needs no credentials and no Spotify Premium.
+
+1. In **Tools → Spotify**, select **This is my playlist** and click **Open Exportify**. The site opens in your browser. Review the permissions it asks for and sign in through Spotify.
+2. Click **Export** beside your playlist. The browser saves the CSV to your download folder.
+3. The panel shows **Watching your download folder for a new export…**, picks up the new file and imports it. It then continues exactly as after a pasted link: search, queue the matched tracks, keep the rest for review, with the same confirmations.
+
+An export you made earlier appears under **Recent exports** (the three newest from the last seven days) with its own **Import** button. If you used **Export All**, extract the ZIP into the download folder first.
+
+What is read, and when:
+
+- Only the top level of your download folder, the one `xdg-user-dir DOWNLOAD` names (`XDG_DOWNLOAD_DIR` in `~/.config/user-dirs.dirs`, else `~/Downloads`). Subfolders are not entered.
+- Only regular files whose name ends in `.csv` and that are at most 8 MiB. Symbolic links, hidden files and anything else are skipped. Of these, the 50 most recently modified are examined, newest first.
+- Of each examined file, only the first 64 KiB, to see whether the header row names a title column and a Spotify ID column such as `Track Name` and `Track URI`. Other CSV files are closed at that point. A file with such a header is read in full to count its tracks, and is listed only if at least one row carries a Spotify track ID. One listing reads at most 32 MiB in full; recognised files beyond that are left out.
+- The folder is listed once when the Spotify page opens and, after **Open Exportify**, every two seconds for files modified since the click. Watching runs only while the page is visible and the panel is open, and ends when an export is found, when you click **Stop watching**, when a Spotify link is handed over from the Downloads page, or 10 minutes after the click, whether or not the page was visible in between. A new file is taken once two listings in a row show it unchanged, so a download in progress is not imported half-written. Nothing is polled otherwise.
+- Nothing is uploaded and nothing is contacted for the listing. File names, modification times and track counts are shown in the panel and not stored. A file is imported, and its track list saved as described under *Stored data and privacy*, only after you confirmed that the playlist is yours: if **This is my playlist** is off when the export is found, the panel waits for it for up to 10 minutes and then drops the found file, which stays available under **Recent exports**.
+
 ## Offline files
 
-For a single playlist, open [Exportify](https://exportify.app/), review the third-party permissions and sign in through Spotify. Choose **Export** beside your playlist. If you used **Export All**, extract the ZIP first.
-
-In **Tools → Spotify**, choose **CSV / JSON file**, paste the full path to the CSV, select **This is my playlist** and click **Import**. Network lookups can stay off for this step. Spotify’s full account data archive can contain multiple playlists and needs conversion to the single-playlist format below.
+To import a file from another place, choose **More**, then **CSV / JSON file**, paste the full path, select **This is my playlist** and click **Import**. Network lookups can stay off for this step; the import then stops after reading the file. Spotify’s full account data archive can contain multiple playlists and needs conversion to the single-playlist format below.
 
 Export the playlist with any tool that produces CSV or JSON and import the file by absolute path. Files are UTF-8, up to 8 MiB and 10,000 tracks. Symbolic links are not followed.
 
@@ -70,6 +88,7 @@ Run from the plugin directory. `transfer.py` reads one JSON request of up to 2 M
 
 ```sh
 printf '%s' '{"action":"status"}' | python3 transfer.py
+printf '%s' '{"action":"exports","since":1798540000}' | python3 transfer.py
 printf '%s' '{"action":"import","own":true,"source":{"kind":"file","value":"/home/me/lists/evening.csv"}}' | python3 transfer.py
 export SPOTIFY_CLIENT_ID=... SPOTIFY_CLIENT_SECRET=...
 printf '%s' '{"action":"import","own":true,"network":true,"source":{"kind":"url","value":"https://open.spotify.com/playlist/<id>"}}' | python3 transfer.py
@@ -86,6 +105,9 @@ printf '%s' '{"action":"export","session":"0123456789abcdef","format":"links","d
 | `match` | `session`, `network`, optional `retry` | `match` with `index`, `match` for each result; `progress`; `done` with `matched`, `uncertain`, `missing`, `errors` |
 | `select` | `session`, `index`, `choice` as `0` to `2`, `{"link": ...}` or `null` | `done` with `index`, `match` and `indices` of all updated rows |
 | `export` | `session`, `format`, `dest` as an absolute path | `done` with `path`, `format`, `rows`, `skipped` |
+| `exports` | optional `since` as a time in epoch seconds | `done` with `folder` and `exports`, newest first and at most five, each with `path`, `name`, `modified` in epoch seconds and `tracks` |
+
+`exports` lists the playlist CSV exports in the download folder as described under *Exportify*. With `since`, only files modified at or after that time are listed. A missing folder gives an empty list. It reads local files only and writes nothing.
 
 ```json
 {"event":"match","index":0,"match":{"key":"sp:Zx00000000000000000001","status":"matched","confidence":0.97,"candidates":[{"video_id":"<id>","title":"Paper Lanterns","artists":["The Quiet Harbors"],"duration_s":201,"score":0.97,"url":"https://music.youtube.com/watch?v=<id>"}],"selected":0,"corrected":false}}

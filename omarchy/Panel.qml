@@ -29,12 +29,13 @@ Ui.Panel {
   readonly property bool protectedOnly: drm && formats.length === 0
   property var baseOptions: defaults
   property bool lookupFailed: false
-  readonly property bool resolving: preferences.resolving || preferences.link !== link
-    || (!!preferences.selectedHost && !preferences.loaded && !lookupFailed)
-  readonly property bool ready: !resolving && !advanced.validationError
+  readonly property bool resolving: settingsView.siteResolving || settingsView.siteLink !== link
+    || (!!settingsView.siteHost && !settingsView.siteLoaded && !lookupFailed)
+  readonly property bool ready: !resolving && !optionsSheet.validationError
   readonly property bool inspectingCurrent: inspection.running && inspection.requestedLink === link
   readonly property bool canSubmit: !!link && ready && !(media && protectedOnly) && !inspectingCurrent
-  readonly property bool showDownload: page !== "studio" && page !== "tools"
+  // The composer and the list show on Downloads unless the options sheet covers them.
+  readonly property bool showDownload: page === "downloads" && sheet === ""
   readonly property var privateKeys: ["proxy", "headers", "cookies_file", "referer", "user_agent"]
 
   function savedOptions(values) {
@@ -45,15 +46,20 @@ Ui.Panel {
 
   property var snapshot: ({items: [], pending: 0, active: 0, history: 0, total: 0, rate: 0})
   property int pageOffset: 0
-  readonly property string section: page === "history" ? "history" : "queue"
-  readonly property string query: section === "history" ? search.text.trim() : ""
+  // Navigation. page: "downloads" | "tools" | "settings"; view (the Downloads
+  // filter): "active" | "done" | "scheduled"; sheet: "" | "options".
+  property string page: "downloads"
+  property string view: "active"
+  property string sheet: ""
+  // The backend still calls its two list sections "queue" and "history".
+  readonly property string section: view === "done" ? "history" : "queue"
+  readonly property string query: section === "history" ? downloadsView.searchText.trim() : ""
   readonly property var listArgs: ["list", "--section", section, "--offset", String(pageOffset), "--search=" + query]
-  readonly property var jobs: snapshot.section === section && snapshot.query === query && snapshot.offset === pageOffset
-    ? snapshot.items : []
+  readonly property bool listed: snapshot.section === section && snapshot.query === query && snapshot.offset === pageOffset
+  readonly property var jobs: listed ? snapshot.items : []
   property string failure: ""
   property string spotifyNotice: ""
   property bool spotifyHasReview: false
-  property string page: "queue"
   property int concurrency: 2
   property var samples: []
   readonly property real rate: snapshot.rate
@@ -61,12 +67,18 @@ Ui.Panel {
   property string formatId: ""
   property string inspectedTitle: ""
   property var presets: ({})
+  property string presetName: ""
   property var stats: ({})
-  property bool confirmClear: false
   readonly property bool busy: !!snapshot.busy
   readonly property string barStatus: snapshot.progress > 0
     ? Commons.I18n.formatNumber(snapshot.progress, 0) + "%" : Commons.I18n.formatNumber(snapshot.pending)
-  readonly property string link: urlField.text.trim()
+  readonly property string link: composer.link
+  // Options that differ from the defaults, not counting what the composer shows itself.
+  readonly property int changedCount: Object.keys(options).filter(key =>
+    !["mode", "quality", "audio_format", "dest"].includes(key) && options[key] !== undefined).length
+  // For the harness and for debugging: the area components by name.
+  readonly property var areas: ({composer: composer, downloads: downloadsView, options: optionsSheet,
+                                 tools: toolsPane, settings: settingsView})
   readonly property bool media: ["video", "video-only", "audio"].includes(options.mode)
   readonly property var submission: formatId && media ? Object.assign({}, options, {format_id: formatId}) : options
 
@@ -135,22 +147,46 @@ Ui.Panel {
   function submit(inspect) {
     if (isSpotifyUrl(link)) {
       if (inspect || !link || !ready) return
-      folder.commit()
+      composer.commitFolder()
       failure = ""
       spotifyNotice = ""
       spotifyHasReview = false
       const target = link
       monitor.ignore(target)
-      urlField.clear()
+      composer.clearLink()
       root.page = "tools"
       toolsPane.startSpotify(target)
       return
     }
     if (inspect ? (!link || !ready || inspection.running) : (!canSubmit || actions.running)) return
-    folder.commit()
+    composer.commitFolder()
     failure = ""
     if (inspect) inspection.probe(link, options)
     else invoke(["add", link, "--options", JSON.stringify(submission)])
+  }
+
+  function openFolder() {
+    composer.commitFolder()
+    if (root.options.dest.startsWith("/")) Quickshell.execDetached(["xdg-open", root.options.dest])
+    else root.failure = strings.t("absolute")
+  }
+
+  // Esc: leave the sheet or the open tool first, then close the panel.
+  function back() {
+    if (sheet !== "") sheet = ""
+    else if (page !== "tools" || !toolsPane.goBack()) root.close()
+  }
+
+  function showTools() {
+    sheet = ""
+    page = "tools"
+  }
+
+  function showQueue() {
+    sheet = ""
+    page = "downloads"
+    view = "active"
+    scroll.contentY = 0
   }
 
   function paste() {
@@ -159,8 +195,8 @@ Ui.Panel {
 
   function choosePreset(name) {
     sitePatch = {}
-    advanced.clearHeaderDraft()
-    presetName.text = name
+    optionsSheet.clearHeaderDraft()
+    presetName = name
     formatId = ""
     baseOptions = compatible(Object.assign({}, defaults, savedOptions(presets[name] || {})))
     persist.restart()
@@ -184,20 +220,30 @@ Ui.Panel {
       refresh()
       config.run(["settings"])
       presetCommand.run(["presets"])
-      if (page === "automation") automation.refresh()
-      if (page === "history") statistics.run(["stats"])
+      if (view === "scheduled") downloadsView.refreshAutomation()
+      if (view === "done") statistics.run(["stats"])
     } else {
       reordering = false
-      confirmClear = false
-      folder.commit()
+      composer.commitFolder()
     }
   }
   onPageChanged: {
     reordering = false
-    confirmClear = false
+    // The sheet belongs to Downloads: leaving the page any way closes it, so
+    // Esc never spends a press on a sheet nobody can see.
+    if (page !== "downloads") sheet = ""
+    // The list was not shown while another page was up; bring it up to date.
+    else reload.restart()
+    scroll.contentY = 0
+  }
+  onSheetChanged: scroll.contentY = 0
+  // Coming back to the composer, typing goes to the link field again.
+  onShowDownloadChanged: if (showDownload && opened) Qt.callLater(composer.focusLink)
+  onViewChanged: {
+    reordering = false
     goToPage(0)
-    if (page === "automation") automation.refresh()
-    if (page === "history") statistics.run(["stats"])
+    if (view === "scheduled") downloadsView.refreshAutomation()
+    if (view === "done") statistics.run(["stats"])
   }
   Component.onCompleted: {
     restore()
@@ -234,7 +280,7 @@ Ui.Panel {
       root.pageOffset = result.offset
       root.snapshot = result
       root.samples = result.active ? root.samples.slice(-39).concat([root.rate]) : []
-      if (root.page === "history" && changed) statistics.run(["stats"])
+      if (root.view === "done" && changed) statistics.run(["stats"])
     }
     onFailure: message => root.failure = message
   }
@@ -257,11 +303,10 @@ Ui.Panel {
     onSuccess: function(result) {
       if (request[0] === "add") {
         monitor.ignore(request[1])
-        if (root.link === request[1]) urlField.clear()
-        root.page = "queue"
-        scroll.contentY = 0
+        if (root.link === request[1]) composer.clearLink()
+        root.showQueue()
       }
-      if (request[0] === "retry") root.page = "queue"
+      if (request[0] === "retry") root.showQueue()
       root.refresh()
     }
     onFailure: message => root.failure = message
@@ -296,12 +341,17 @@ Ui.Panel {
       }
     }
   }
+  // Formats (inspect) is offered for a resolved, ordinary link that is not being checked already.
+  QtObject {
+    id: inspectGate
+    readonly property bool enabled: !!root.link && root.ready && !inspection.running && !root.isSpotifyUrl(root.link)
+  }
   JsonCommand {
     id: presetCommand
     script: "extras.py"
     onSuccess: function(result) {
       root.presets = result
-      if (request[0] === "forget") presetName.clear()
+      if (request[0] === "forget") root.presetName = ""
     }
     onFailure: message => root.failure = message
   }
@@ -315,7 +365,7 @@ Ui.Panel {
     id: monitor
     enabled: root.watchClipboard
     onDetected: function(link) {
-      if (!urlField.text && !(root.opened && urlField.activeFocus)) urlField.text = link
+      if (!composer.linkText && !(root.opened && composer.linkFocused)) composer.setLink(link)
     }
   }
   Process {
@@ -326,7 +376,7 @@ Ui.Panel {
       waitForEnd: true
       onStreamFinished: {
         const link = text.trim()
-        if (link.length <= 8192 && (/^https?:\/\/\S+$/i.test(link) || root.isSpotifyUrl(link))) urlField.text = link
+        if (link.length <= 8192 && (/^https?:\/\/\S+$/i.test(link) || root.isSpotifyUrl(link))) composer.setLink(link)
         else root.failure = strings.t("noLink")
       }
     }
@@ -341,12 +391,49 @@ Ui.Panel {
     onPressed: root.toggle()
   }
 
-  component Picker: Ui.Dropdown {
-    id: picker
-    required property string current
+  // Dismissible inline message under the navigation row.
+  component Notice: Rectangle {
+    id: notice
+    property string icon: ""
+    property string text: ""
+    property bool urgent: false
+    property int lines: 3
+    default property alias actions: noticeActions.data
+    signal dismissed()
+    readonly property color ink: urgent ? Commons.Color.urgent : root.fg
+
     Layout.fillWidth: true
-    Layout.minimumWidth: 0
-    Binding { target: picker; property: "value"; value: picker.current }
+    implicitHeight: noticeRow.implicitHeight + Style.space(10)
+    radius: Style.cornerRadius
+    color: Qt.alpha(ink, 0.08)
+    border.width: 1
+    border.color: Qt.alpha(ink, urgent ? 0.45 : 0.18)
+    Accessible.role: Accessible.AlertMessage
+    Accessible.name: text
+
+    RowLayout {
+      id: noticeRow
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(4)
+      spacing: Style.space(8)
+      Label {
+        Layout.fillWidth: false
+        text: notice.icon
+        color: notice.ink
+        font.pixelSize: Style.font.body
+        elide: Text.ElideNone
+      }
+      Label { text: notice.text; wrapMode: Text.Wrap; maximumLineCount: notice.lines }
+      RowLayout { id: noticeActions; Layout.fillWidth: false; spacing: Style.space(4) }
+      IconAction {
+        iconText: "\u{F0156}"
+        tooltipText: strings.t("dismiss")
+        onClicked: notice.dismissed()
+      }
+    }
   }
 
   Ui.KeyboardPanel {
@@ -355,367 +442,245 @@ Ui.Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    yielding: studio.choosing
-    focusTarget: root.showDownload ? urlField : scroll
+    yielding: toolsPane.choosing
+    focusTarget: root.showDownload ? composer.linkField : scroll
     contentWidth: panel.fittedContentWidth(Style.space(580))
     contentHeight: panel.fittedContentHeight(Math.min(Style.space(710), header.implicitHeight + body.implicitHeight + Style.space(12)))
 
-    ColumnLayout {
-      id: header
-      anchors.top: parent.top
-      anchors.left: parent.left
-      anchors.right: parent.right
-      spacing: Style.space(6)
-      RowLayout {
-        Layout.fillWidth: true
-        Label { text: "yt-dlp"; font.pixelSize: Style.font.title; font.bold: true }
-        Label {
-          Layout.fillWidth: false
-          text: [root.options.engine || "system", root.options.speed || "auto", root.options.browser || ""].filter(Boolean).join("  ·  ")
-          opacity: 0.8
-        }
-        Action {
-          text: strings.t("folder")
-          onClicked: {
-            folder.commit()
-            if (root.options.dest.startsWith("/")) Quickshell.execDetached(["xdg-open", root.options.dest])
-            else root.failure = strings.t("absolute")
-          }
-        }
-      }
-      RowLayout {
-        visible: !!root.failure
-        Layout.fillWidth: true
-        Label { text: root.failure; wrapMode: Text.Wrap; maximumLineCount: 5 }
-        Action { text: "×"; tooltipText: strings.t("dismiss"); onClicked: root.failure = "" }
-      }
-      RowLayout {
-        visible: root.spotifyNotice !== ""
-        Layout.fillWidth: true
-        Label { text: root.spotifyNotice; wrapMode: Text.Wrap; maximumLineCount: 3 }
-        Action {
-          visible: root.spotifyHasReview
-          text: strings.t("spotifyReview")
-          onClicked: {
-            root.spotifyNotice = ""
-            root.spotifyHasReview = false
-            root.page = "tools"
-            toolsPane.openSpotifyReview()
-          }
-        }
-        Action { text: "×"; tooltipText: strings.t("dismiss"); onClicked: { root.spotifyNotice = ""; root.spotifyHasReview = false } }
-      }
-      Ui.PanelSeparator { Layout.fillWidth: true; foreground: root.fg }
-      GridLayout {
-        Layout.fillWidth: true
-        columns: 4
-        uniformCellWidths: true
-        rowSpacing: Style.space(3)
-        Repeater {
-          model: ["queue", "history", "advanced", "automation", "studio", "tools", "preferences"]
-          delegate: Action {
-            required property string modelData
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            Layout.columnSpan: modelData === "preferences" ? 2 : 1
-            selected: root.page === modelData
-            text: strings.t(modelData) + (modelData === "queue" && root.snapshot.pending ? "  " + root.snapshot.pending : "")
-            onClicked: root.page = modelData
-          }
-        }
-      }
-    }
-
-    Flickable {
-      id: scroll
-      anchors.top: header.bottom
-      anchors.topMargin: Style.space(10)
-      anchors.left: parent.left
-      anchors.right: parent.right
-      anchors.bottom: parent.bottom
-      contentHeight: body.implicitHeight
-      contentWidth: width
-      clip: true
-      boundsBehavior: Flickable.StopAtBounds
-      flickableDirection: Flickable.VerticalFlick
-      Keys.onEscapePressed: root.close()
-      Ui.WheelScroll { flickable: scroll }
-      Controls.ScrollBar.vertical: Controls.ScrollBar { policy: Controls.ScrollBar.AsNeeded }
+    // A focus scope, so Esc still arrives after the focused control went away
+    // with its page (a hub card, the sheet's Back). Controls that use the key
+    // themselves (an open dropdown, the folder field) take it first.
+    FocusScope {
+      id: surface
+      anchors.fill: parent
+      focus: true
+      Keys.onEscapePressed: root.back()
 
       ColumnLayout {
-        id: body
-        width: scroll.width - Style.space(8)
-        spacing: Style.space(10)
-
+        id: header
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        spacing: Style.space(6)
         RowLayout {
           Layout.fillWidth: true
-          visible: root.showDownload
-          Ui.TextField {
-            id: urlField
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            maximumLength: 8192
-            placeholderText: strings.t("link")
-            onAccepted: root.submit(false)
-          }
-          Action { text: strings.t("paste"); onClicked: root.paste() }
+          spacing: Style.space(4)
           Action {
-            text: strings.t(inspection.running ? "inspecting" : "inspect")
-            enabled: !!root.link && root.ready && !inspection.running && !root.isSpotifyUrl(root.link)
-            onClicked: root.submit(true)
+            selected: root.page === "downloads"
+            text: strings.t("nav.downloads") + (root.snapshot.pending ? "  " + Commons.I18n.formatNumber(root.snapshot.pending) : "")
+            onClicked: { root.sheet = ""; root.page = "downloads" }
           }
           Action {
-            text: strings.t("add")
-            enabled: root.canSubmit && !actions.running
-            active: enabled
-            onClicked: root.submit(false)
-          }
-        }
-        RowLayout {
-          Layout.fillWidth: true
-          uniformCellSizes: true
-          visible: root.showDownload
-          Picker {
-            label: strings.t("mode")
-            options: ["video", "video-only", "audio", "subtitles", "transcript", "thumbnail", "metadata"].map(k => ({value: k, label: strings.t(k)}))
-            current: root.options.mode
-            onChanged: value => root.change("mode", value)
-          }
-          Picker {
-            visible: root.media && root.options.mode !== "audio"
-            label: strings.t("quality")
-            current: root.options.quality
-            options: [{value: "best", label: strings.t("best")}].concat(["2160","1440","1080","720","480","360"].map(h => ({value:h, label:h+"p"})))
-            onChanged: value => root.change("quality", value)
-          }
-          Picker {
-            visible: root.options.mode === "audio"
-            label: strings.t("format")
-            current: root.options.audio_format
-            options: [{value: "keep", label: strings.t("keep")}, "mp3", "m4a", "aac", "opus", "flac", "wav", "vorbis", "alac"]
-            onChanged: value => root.change("audio_format", value)
-          }
-          Picker {
-            label: strings.t("preset")
-            current: presetName.text
-            options: [{value: "", label: strings.t("defaults")}].concat(Object.keys(root.presets).sort())
-            onChanged: value => root.choosePreset(value)
-          }
-        }
-        Label {
-          visible: root.showDownload && (root.resolving || Object.keys(root.sitePatch).length > 0)
-          text: strings.t(root.resolving ? "applyingSite" : "siteApplied")
-          opacity: 0.8
-        }
-        Label {
-          visible: root.showDownload && !!root.access
-          text: {
-            if (!root.drm) return strings.t("access." + (root.access || "unknown"))
-            const parts = [strings.t("access.drm")]
-            if (!["drm", "unknown"].includes(root.access)) parts.push(strings.t("access." + root.access))
-            parts.push(strings.t(root.protectedOnly ? "access.noFormats" : "access.mixed"))
-            return parts.join("  ·  ")
-          }
-          wrapMode: Text.Wrap
-        }
-        Label { visible: root.showDownload && !!root.inspectedTitle; text: root.inspectedTitle; font.bold: true }
-        Picker {
-          visible: root.showDownload && root.formats.length > 0
-          enabled: root.media
-          current: root.formatId
-          options: [{value: "", label: strings.t("automatic")}].concat(root.formats.map(f => ({
-            value: f.format_id,
-            label: [f.format_id, f.ext, f.resolution, f.note, f.video_only ? strings.t("video-only") : "",
-              f.size ? Commons.I18n.formatNumber(f.size / 1048576, 1) + " MiB" : ""].filter(Boolean).join("  ·  ")
-          })))
-          onChanged: function(value) {
-            if (value && root.options.audio_language) root.change("audio_language", undefined)
-            root.formatId = value
-          }
-        }
-        FolderField {
-          id: folder
-          visible: root.showDownload
-          Layout.fillWidth: true
-          home: root.home
-          placeholder: strings.t("destination")
-          value: root.options.dest
-          foreground: root.fg
-          onCommitted: path => root.change("dest", path || root.defaults.dest)
-          onEscaped: root.close()
-        }
-        RowLayout {
-          visible: root.page === "queue"
-          Layout.fillWidth: true
-          Label {
-            text: root.snapshot.pending ? strings.t("active").arg(root.snapshot.active).arg(root.concurrency) : strings.t("empty")
-            opacity: 0.8
-          }
-          Label { Layout.fillWidth: false; text: strings.t("parallel") }
-          Picker {
-            Layout.fillWidth: false
-            Layout.preferredWidth: Style.space(74)
-            current: String(root.concurrency)
-            options: ["1","2","3","4","5","6","7","8"]
-            onChanged: value => config.run(["settings", "--options", JSON.stringify({concurrency: Number(value)})])
-          }
-        }
-        RowLayout {
-          visible: root.page === "history"
-          Layout.fillWidth: true
-          Label {
-            text: strings.t("stats").arg(root.stats.counts?.completed || 0).arg(root.stats.counts?.failed || 0)
-                .arg(Commons.I18n.formatNumber((root.stats.output_bytes || 0) / 1048576, 1))
-            wrapMode: Text.Wrap
+            selected: root.page === "tools"
+            text: strings.t("nav.tools")
+            onClicked: root.showTools()
           }
           Action {
-            visible: root.snapshot.history > 0
-            text: strings.t(root.confirmClear ? "confirm" : "clear")
+            selected: root.page === "settings"
+            text: strings.t("nav.settings")
+            onClicked: { root.sheet = ""; root.page = "settings" }
+          }
+          Item { Layout.fillWidth: true }
+          IconAction {
+            visible: settingsView.needsAttention
+            iconText: "\u{F0028}"
+            foreground: Commons.Color.urgent
+            hoverColor: Commons.Color.urgent
+            tooltipText: strings.t("nav.health")
             onClicked: {
-              if (root.confirmClear) root.invoke(["clear"])
-              root.confirmClear = !root.confirmClear
+              root.sheet = ""
+              root.page = "settings"
+              settingsView.showAttention()
             }
           }
         }
-        RowLayout {
-          visible: root.page === "queue" && root.snapshot.active > 0
-          Layout.fillWidth: true
-          Label {
-            Layout.fillWidth: false
-            text: strings.t("aggregate").arg(Commons.I18n.formatNumber(root.rate / 1048576, 2))
-          }
-          RowLayout {
-            Layout.fillWidth: true
-            Layout.preferredHeight: Style.space(20)
-            spacing: Style.space(1)
-            readonly property real peak: Math.max(1, ...root.samples)
-            id: chart
-            Repeater {
-              model: 40
-              delegate: Rectangle {
-                required property int index
-                Layout.fillWidth: true
-                Layout.alignment: Qt.AlignBottom
-                Layout.preferredHeight: Math.max(1, Style.space(19) * (root.samples[index + root.samples.length - 40] || 0) / chart.peak)
-                color: root.fg
-                opacity: index < 40 - root.samples.length ? 0.15 : 0.8
-              }
+        Notice {
+          visible: !!root.failure
+          urgent: true
+          lines: 5
+          icon: "\u{F05D6}"
+          text: root.failure
+          onDismissed: root.failure = ""
+        }
+        Notice {
+          visible: root.spotifyNotice !== ""
+          icon: "\u{F04C7}"
+          text: root.spotifyNotice
+          onDismissed: { root.spotifyNotice = ""; root.spotifyHasReview = false }
+          Action {
+            visible: root.spotifyHasReview
+            text: strings.t("spotifyReview")
+            onClicked: {
+              root.spotifyNotice = ""
+              root.spotifyHasReview = false
+              root.showTools()
+              toolsPane.openSpotifyReview()
             }
           }
         }
-        Ui.TextField {
-          id: search
-          visible: root.page === "history" && root.snapshot.history > 0
-          Layout.fillWidth: true
-          placeholderText: strings.t("searchHistory")
-          maximumLength: 256
-          onTextChanged: root.goToPage(0)
-        }
-        Repeater {
-          id: rows
-          readonly property var items: root.page === "history" || root.page === "queue" ? root.jobs : []
-          model: rows.items.length
-          delegate: JobRow {
-            required property int index
+        Ui.PanelSeparator { Layout.fillWidth: true; foreground: root.fg }
+      }
+
+      Flickable {
+        id: scroll
+        anchors.top: header.bottom
+        anchors.topMargin: Style.space(10)
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        contentHeight: body.implicitHeight
+        contentWidth: width
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
+        Ui.WheelScroll { flickable: scroll }
+        Controls.ScrollBar.vertical: Controls.ScrollBar { policy: Controls.ScrollBar.AsNeeded }
+
+        ColumnLayout {
+          id: body
+          width: scroll.width - Style.space(8)
+          spacing: Style.space(10)
+
+          Composer {
+            id: composer
             Layout.fillWidth: true
-            job: rows.items[index] || ({status: "queued"})
+            visible: root.showDownload
             catalog: strings
-            queueIndex: job.queueIndex ?? -1
+            options: root.options
+            presets: root.presets
+            presetName: root.presetName
+            home: root.home
+            defaultDest: root.defaults.dest
+            foreground: root.fg
+            resolving: root.resolving
+            siteApplied: Object.keys(root.sitePatch).length > 0
+            canSubmit: root.canSubmit
+            submitting: actions.running
+            canInspect: inspectGate.enabled
+            inspecting: inspection.running
+            spotifyLink: root.isSpotifyUrl(root.link)
+            validationError: optionsSheet.validationError
+            formats: root.formats
+            formatId: root.formatId
+            inspectedTitle: root.inspectedTitle
+            access: root.access
+            drm: root.drm
+            changedCount: root.changedCount
+            optionsSummary: [root.options.engine || "system", root.options.speed || "auto", root.options.browser || ""].filter(Boolean).join("  ·  ")
+            onSubmitted: root.submit(false)
+            onInspectRequested: root.submit(true)
+            onPasteRequested: root.paste()
+            onChanged: (key, value) => root.change(key, value)
+            onPresetChosen: name => root.choosePreset(name)
+            onFormatChosen: id => root.formatId = id
+            onOptionsRequested: root.sheet = "options"
+            onOpenFolderRequested: root.openFolder()
+          }
+          Ui.PanelSeparator { visible: root.showDownload; Layout.fillWidth: true; foreground: root.fg }
+          DownloadsView {
+            id: downloadsView
+            Layout.fillWidth: true
+            visible: root.opened && root.showDownload
+            catalog: strings
+            foreground: root.fg
+            view: root.view
+            jobs: root.jobs
+            listed: root.listed
+            snapshot: root.snapshot
+            pageOffset: root.pageOffset
+            samples: root.samples
+            stats: root.stats
+            automationLink: root.canSubmit ? root.link : ""
+            automationOptions: root.submission
+            onViewChosen: name => root.view = name
+            onSearchEdited: root.goToPage(0)
+            onPageRequested: offset => root.goToPage(offset)
+            onAction: args => root.invoke(args)
             onReorderStarted: root.reordering = true
             onReorderEnded: {
               root.reordering = false
               if (!actions.running) root.refresh()
             }
-            onAction: args => root.invoke(args)
             onStudioRequested: function(path) {
-              studio.openFile(path)
-              root.page = "studio"
+              toolsPane.openStudio(path)
+              root.showTools()
             }
+            onFailure: message => root.failure = message
+            onSubmitted: root.refresh()
           }
-        }
-        RowLayout {
-          visible: rows.items.length > 0 && root.snapshot.total > root.snapshot.limit
-          Layout.fillWidth: true
-          Action {
-            text: "←"
-            enabled: root.pageOffset > 0
-            onClicked: root.goToPage(Math.max(0, root.pageOffset - root.snapshot.limit))
-          }
-          Label {
+          OptionsSheet {
+            id: optionsSheet
             Layout.fillWidth: true
-            horizontalAlignment: Text.AlignHCenter
-            text: (root.pageOffset + 1) + "–" + (root.pageOffset + rows.items.length) + " / " + root.snapshot.total
-          }
-          Action {
-            text: "→"
-            enabled: root.pageOffset + rows.items.length < root.snapshot.total
-            onClicked: root.goToPage(root.pageOffset + root.snapshot.limit)
-          }
-        }
-        RowLayout {
-          visible: root.page === "advanced"
-          Layout.fillWidth: true
-          Ui.TextField { id: presetName; Layout.fillWidth: true; maximumLength: 64; placeholderText: strings.t("presetName") }
-          Action {
-            enabled: !!presetName.text.trim() && root.ready
-            text: strings.t("save")
-            onClicked: {
-              folder.commit()
-              presetCommand.run(["save", presetName.text.trim(), "--options", JSON.stringify(root.savedOptions(root.baseOptions))])
-            }
-          }
-          Action {
-            visible: Object.keys(root.presets).includes(presetName.text)
-            text: strings.t("forget")
-            onClicked: presetCommand.run(["forget", presetName.text])
-          }
-          Action { text: strings.t("reset"); onClicked: root.choosePreset("") }
-        }
-        Label {
-          visible: !!advanced.validationError && !(root.page === "advanced" && advanced.section === "network")
-          text: advanced.validationError
-          wrapMode: Text.Wrap
-        }
-        Advanced {
-          id: advanced
-          Layout.fillWidth: true
-          visible: root.opened && root.page === "advanced"
-          options: root.options
-          foreground: root.fg
-          onChanged: (key, value) => root.change(key, value)
-        }
-        ColumnLayout {
-          visible: root.opened && root.page === "preferences"
-          Layout.fillWidth: true
-          Ui.Toggle {
-            Layout.fillWidth: true
+            visible: root.opened && root.page === "downloads" && root.sheet === "options"
+            catalog: strings
             foreground: root.fg
-            label: strings.t("monitorClipboard")
-            checked: root.watchClipboard
-            onClicked: {
+            options: root.options
+            presets: root.presets
+            presetName: root.presetName
+            changedCount: root.changedCount
+            ready: root.ready
+            onClosed: root.sheet = ""
+            onChanged: (key, value) => root.change(key, value)
+            onPresetNameEdited: text => root.presetName = text
+            onSaveRequested: function(name) {
+              composer.commitFolder()
+              presetCommand.run(["save", name, "--options", JSON.stringify(root.savedOptions(root.baseOptions))])
+            }
+            onForgetRequested: name => presetCommand.run(["forget", name])
+            onResetRequested: root.choosePreset("")
+          }
+          Tools {
+            id: toolsPane
+            Layout.fillWidth: true
+            visible: root.opened && root.page === "tools"
+            catalog: strings
+            options: root.options
+            ready: root.ready
+            onFailure: message => root.failure = message
+            onSubmitted: root.refresh()
+            onSpotifyQueued: function(added, skipped, reviewCount) {
+              root.refresh()
+              if (added > 0) {
+                root.spotifyHasReview = reviewCount > 0
+                root.spotifyNotice = reviewCount > 0
+                  ? strings.t("spotifyBannerReview").arg(added).arg(reviewCount)
+                  : strings.t("spotifyBannerQueued").arg(added)
+                root.showQueue()
+              } else if (reviewCount > 0) {
+                root.spotifyNotice = ""
+                root.spotifyHasReview = false
+                root.showTools()
+                toolsPane.openSpotifyReview()
+              }
+            }
+            onSpotifyReviewNeeded: function(sessionName, queuedCount, reviewCount) {
+              root.spotifyNotice = ""
+              root.spotifyHasReview = reviewCount > 0
+              if (root.page !== "tools") {
+                root.showTools()
+                toolsPane.openSpotifyReview()
+              }
+            }
+          }
+          SettingsView {
+            id: settingsView
+            Layout.fillWidth: true
+            visible: root.opened && root.page === "settings"
+            catalog: strings
+            foreground: root.fg
+            link: root.link
+            options: root.options
+            watchClipboard: root.watchClipboard
+            concurrency: root.concurrency
+            active: root.opened
+            onFailure: message => root.failure = message
+            onWatchClipboardToggled: {
               root.watchClipboard = !root.watchClipboard
               persist.restart()
             }
-          }
-          Label {
-            text: strings.t("monitorHint")
-            opacity: 0.8
-            wrapMode: Text.Wrap
-          }
-          Ui.PanelSeparator { Layout.fillWidth: true; foreground: root.fg }
-          Preferences {
-            id: preferences
-            Layout.fillWidth: true
-            catalog: strings
-            link: root.link
-            options: root.options
-            // Use this binding's change signal so lookup sees the new host
-            // synchronously even when its cache is already populated.
-            onLinkChanged: {
-              root.lookupFailed = false
-              preferences.lookup(root.link)
-            }
-            onFailure: function(message) {
+            onConcurrencyChosen: value => config.run(["settings", "--options", JSON.stringify({concurrency: value})])
+            onSiteLookupStarted: root.lookupFailed = false
+            onSiteLookupFailed: function(message) {
               root.lookupFailed = true
               root.failure = message
             }
@@ -725,56 +690,6 @@ Ui.Panel {
             }
             onPresetsChanged: presetCommand.run(["presets"])
           }
-        }
-        Studio {
-          id: studio
-          Layout.fillWidth: true
-          visible: root.opened && root.page === "studio"
-          catalog: strings
-          onFailure: message => root.failure = message
-        }
-        Tools {
-          id: toolsPane
-          Layout.fillWidth: true
-          visible: root.opened && root.page === "tools"
-          catalog: strings
-          options: root.options
-          enabled: root.ready
-          onFailure: message => root.failure = message
-          onSubmitted: root.refresh()
-          onSpotifyQueued: function(added, skipped, reviewCount) {
-            root.refresh()
-            if (added > 0) {
-              root.spotifyHasReview = reviewCount > 0
-              root.spotifyNotice = reviewCount > 0
-                ? strings.t("spotifyBannerReview").arg(added).arg(reviewCount)
-                : strings.t("spotifyBannerQueued").arg(added)
-              root.page = "queue"
-              scroll.contentY = 0
-            } else if (reviewCount > 0) {
-              root.spotifyNotice = ""
-              root.spotifyHasReview = false
-              root.page = "tools"
-              toolsPane.openSpotifyReview()
-            }
-          }
-          onSpotifyReviewNeeded: function(sessionName, queuedCount, reviewCount) {
-            root.spotifyNotice = ""
-            root.spotifyHasReview = reviewCount > 0
-            if (root.page !== "tools") {
-              root.page = "tools"
-              toolsPane.openSpotifyReview()
-            }
-          }
-        }
-        Automation {
-          id: automation
-          Layout.fillWidth: true
-          visible: root.opened && root.page === "automation"
-          link: root.canSubmit ? root.link : ""
-          options: root.submission
-          onFailure: message => root.failure = message
-          onSubmitted: root.refresh()
         }
       }
     }

@@ -7,31 +7,35 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
+// Tools: a hub of cards, each opening one tool full-panel with a sub-header
+// that leads back. page: "" (hub) | "batch" | "spotify" | "studio" | "zip".
 ColumnLayout {
   id: root
   required property var catalog
   required property var options
+  // False while the link's site settings are being resolved or an option is
+  // invalid: tools that queue downloads with `options` wait for it.
+  property bool ready: true
   signal submitted()
   signal failure(string message)
   signal spotifyQueued(int added, int skipped, int reviewCount)
   signal spotifyReviewNeeded(string sessionName, int queuedCount, int reviewCount)
   spacing: Style.space(8)
 
-  property string page: "batch"
+  property string page: ""
+  readonly property var pages: [
+    {name: "batch", icon: "\u{F126F}"}, {name: "spotify", icon: "\u{F04C7}"},
+    {name: "studio", icon: "\u{F0A17}"}, {name: "zip", icon: "\u{F07B9}"}
+  ]
+  // True while Studio's file chooser is up, so the panel can yield to it.
+  readonly property bool choosing: studio.choosing
   property bool fromFile: false
   property bool duplicates: false
   property bool allowAuth: false
   property var result: null
   property var freeBytes: null
-  property var report: null
-  property var plan: null
-  onVisibleChanged: if (!visible) plan = null
-  onPageChanged: plan = null
-  property var engines: ({})
-  property string channel: "nightly"
-  property var check: null
   readonly property bool signedIn: !!(options.browser || options.cookies_file || options.proxy || options.referer || Object.keys(options.headers || {}).length)
-  readonly property bool busy: helper.running || engine.running
+  readonly property bool busy: helper.running
   readonly property string input: JSON.stringify({file: fromFile ? file.text.trim() : "",
       links: fromFile ? "" : links.text, options: options, minimum: minimum.text,
       allowAuth: allowAuth, duplicates: duplicates})
@@ -41,14 +45,19 @@ ColumnLayout {
   function trKey(key) { return catalog.t("tools." + key) }
   function startSpotify(url) { page = "spotify"; spotifyPane.startFromUrl(url) }
   function openSpotifyReview() { page = "spotify"; spotifyPane.showReview() }
+  function openStudio(path) { page = "studio"; studio.openFile(path) }
+  // Leaves the open tool for the hub. False when the hub is already showing.
+  function goBack() {
+    if (page === "") return false
+    page = ""
+    return true
+  }
   function amount(n) { return Commons.I18n.formatNumber(n / 1073741824, 1) }
-  function run(action, packageName) {
+  function run(action) {
     if (busy) return
     const payload = action === "preview" || action === "enqueue" ? JSON.parse(input) : {}
     payload.action = action
     if (action === "enqueue") payload.signature = result?.signature
-    if (action === "plan") { plan = null; payload.package = packageName }
-    if (action === "install") { payload.package = plan.package; plan = null }
     if (action === "disk") payload.dest = options.dest
     helper.context = input
     helper.payload = JSON.stringify(payload)
@@ -70,16 +79,6 @@ ColumnLayout {
         try { data = JSON.parse(text) }
         catch (e) { root.failure(root.trKey("invalid")); return }
         if (data.error) { root.failure(data.error); return }
-        if (helper.operation === "plan") {
-          if (root.visible && root.page === "doctor") root.plan = data
-          return
-        }
-        if (helper.operation === "install") {
-          root.plan = null
-          Qt.callLater(() => root.run("doctor"))
-          return
-        }
-        if (helper.operation === "doctor") { root.report = data; return }
         if (helper.operation === "enqueue") root.submitted()
         if (root.input !== helper.context) return
         root.freeBytes = data.free_bytes
@@ -87,39 +86,40 @@ ColumnLayout {
       }
     }
   }
-  JsonCommand {
-    id: engine
-    script: "engine.py"
-    onSuccess: function(data) {
-      if (data.engines) root.engines = data.engines
-      else if (request[0] === "check") root.check = data
-      else engine.run(["status"])
-    }
-    onFailure: message => root.failure(message)
-  }
-  RowLayout {
+
+  GridLayout {
+    visible: root.page === ""
     Layout.fillWidth: true
-    uniformCellSizes: true
+    columns: 2
+    uniformCellWidths: true
+    columnSpacing: Style.space(10)
+    rowSpacing: Style.space(10)
     Repeater {
-      model: ["batch", "spotify", "zip", "engines", "doctor"]
-      delegate: Action {
-        required property string modelData
+      model: root.pages
+      delegate: Card {
+        required property var modelData
         Layout.fillWidth: true
-        selected: root.page === modelData
-        text: root.trKey(modelData)
-        onClicked: {
-          root.page = modelData
-          if (modelData === "engines" && !root.busy) engine.run(["status"])
-          if (modelData === "doctor" && !root.report) root.run("doctor")
-        }
+        Layout.fillHeight: true
+        interactive: true
+        icon: modelData.icon
+        title: root.catalog.t("hub." + modelData.name)
+        description: root.catalog.t("hub." + modelData.name + "Hint")
+        onClicked: root.page = modelData.name
       }
     }
   }
-  Label { visible: root.busy; text: root.trKey("busy") }
+  SubHeader {
+    visible: root.page !== ""
+    title: root.page === "" ? "" : root.catalog.t("hub." + root.page)
+    backLabel: root.catalog.t("hub.back")
+    onBack: root.goBack()
+  }
+  Label { visible: root.busy && root.page === "batch"; text: root.trKey("busy"); muted: true }
   Spotify {
     id: spotifyPane
     Layout.fillWidth: true
     visible: root.visible && root.page === "spotify"
+    enabled: root.ready
     catalog: root.catalog
     folder: root.options.dest || ""
     options: root.options
@@ -133,11 +133,20 @@ ColumnLayout {
   Archive {
     Layout.fillWidth: true
     visible: root.visible && root.page === "zip"
+    enabled: root.ready
+    catalog: root.catalog
+    onFailure: message => root.failure(message)
+  }
+  Studio {
+    id: studio
+    Layout.fillWidth: true
+    visible: root.visible && root.page === "studio"
     catalog: root.catalog
     onFailure: message => root.failure(message)
   }
   ColumnLayout {
     visible: root.page === "batch"
+    enabled: root.ready
     Layout.fillWidth: true
     spacing: Style.space(8)
     RowLayout {
@@ -213,68 +222,5 @@ ColumnLayout {
       }
     }
     Label { text: (root.result?.sites || []).join(" · "); visible: text.length > 0; wrapMode: Text.WrapAnywhere; maximumLineCount: 5 }
-  }
-  ColumnLayout {
-    Layout.fillWidth: true
-    visible: root.page === "engines"
-    Dropdown {
-      Layout.fillWidth: true
-      options: ["stable", "nightly", "master"]
-      value: root.channel
-      enabled: !root.busy
-      onChanged: value => { root.channel = value; root.check = null }
-    }
-    RowLayout {
-      Layout.fillWidth: true
-      Action { text: root.trKey("check"); enabled: !root.busy; onClicked: engine.run(["check", root.channel]) }
-      Action {
-        readonly property bool automatic: !!root.engines[root.channel]?.auto
-        enabled: !root.busy && (!!root.engines[root.channel]?.installed || automatic)
-        text: root.trKey("auto") + " · " + root.trKey(automatic ? "on" : "off")
-        selected: automatic
-        onClicked: engine.run(["auto", root.channel, automatic ? "off" : "on"])
-      }
-      Action { visible: !!root.check; text: root.trKey("notes"); onClicked: Qt.openUrlExternally(root.check.notes) }
-    }
-    Label { visible: !!root.check; text: root.trKey(root.check?.available ? "new" : "current") }
-    Label { text: root.trKey("updateHint"); wrapMode: Text.Wrap }
-  }
-  ColumnLayout {
-    Layout.fillWidth: true
-    visible: root.page === "doctor"
-    Action { text: root.trKey("scan"); enabled: !root.busy; onClicked: root.run("doctor") }
-    Label { text: root.trKey("need"); wrapMode: Text.Wrap }
-    Label {
-      visible: !!root.report
-      text: ["yt-dlp " + (root.report?.engines.system.version || "—"),
-        "EJS " + (root.report?.engines.system.ejs || "—"), root.report?.engines.system.javascript || ""].join("  ·  ")
-    }
-    ColumnLayout {
-      Layout.fillWidth: true
-      visible: !!root.plan
-      Label { text: root.trKey("packagePrompt").arg(root.plan?.package || ""); wrapMode: Text.Wrap }
-      Label { text: root.plan?.packages || ""; wrapMode: Text.WrapAnywhere }
-      Label { text: root.plan?.command || ""; wrapMode: Text.WrapAnywhere; opacity: 0.75 }
-      RowLayout {
-        Action { text: root.trKey("authorize"); enabled: !root.busy; onClicked: root.run("install") }
-        Action { text: root.catalog.t("cancel"); enabled: !root.busy; onClicked: root.plan = null }
-      }
-    }
-    Repeater {
-      model: root.report?.packages || []
-      delegate: RowLayout {
-        id: programRow
-        required property var modelData
-        Layout.fillWidth: true
-        Label { text: modelData.program }
-        Label { text: root.trKey(modelData.found ? "found" : "missing") }
-        Action {
-          text: root.catalog.t("advanced.install")
-          visible: !programRow.modelData.found
-          enabled: !root.busy
-          onClicked: root.run("plan", programRow.modelData.package)
-        }
-      }
-    }
   }
 }

@@ -18,8 +18,8 @@ ColumnLayout {
   property string home
   property string placeholder: ""
   property string value: ""
-  property color foreground: Commons.Color.foreground
-  property color dim: Qt.darker(foreground, 1.45)
+  property color foreground: Commons.Color.popups.text
+  property color dim: Qt.alpha(foreground, 0.7)
   property string fontFamily: Style.font.family
   property int shownCount: 6
 
@@ -98,6 +98,12 @@ ColumnLayout {
     root.request()
   }
 
+  // For a caller that reveals the field on demand and wants typing to start in it.
+  function focusField() {
+    field.forceActiveFocus()
+    field.cursorPosition = field.text.length
+  }
+
   function commit() {
     var next = root.normalizedPath(field.text)
     if (next === root.value) return
@@ -174,7 +180,7 @@ ColumnLayout {
       required property var modelData
 
       Layout.fillWidth: true
-      implicitHeight: suggestionText.implicitHeight + Style.space(8)
+      implicitHeight: suggestionText.implicitHeight + Style.space(6)
       foreground: root.foreground
 
       Text {

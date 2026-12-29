@@ -348,17 +348,35 @@ def split_artists(text):
     return [part for part in (clean(p) for p in text.split(";" if ";" in text else ",")) if part]
 
 
-def read_csv(text):
+def delimiter(text):
     first = text.split("\n", 1)[0]
-    delimiter = max(",;\t", key=first.count)
-    rows = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
+    return max(",;\t", key=first.count)
+
+
+def columns(cells):
+    """Map the Track fields to the columns of a CSV header row, by the names in COLUMNS."""
+    header = [re.sub(r"[^a-z0-9]", "", cell.lower()) for cell in cells]
+    index = {}
+    for field, names in COLUMNS.items():
+        found = next((header.index(name) for name in names if name in header), None)
+        if found is not None:
+            index[field] = found
+    return index
+
+
+def csv_fields(text):
+    """The Track fields named by the first line of CSV text; empty when it is not a header."""
+    first = text.split("\n", 1)[0]
     try:
-        header = [re.sub(r"[^a-z0-9]", "", cell.lower()) for cell in next(rows, [])]
-        index = {}
-        for field, names in COLUMNS.items():
-            found = next((header.index(name) for name in names if name in header), None)
-            if found is not None:
-                index[field] = found
+        return set(columns(next(csv.reader(io.StringIO(first, newline=""), delimiter=delimiter(first)), [])))
+    except csv.Error:
+        return set()
+
+
+def read_csv(text):
+    rows = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter(text))
+    try:
+        index = columns(next(rows, []))
         if "title" not in index:
             raise ValueError("CSV needs a title column such as \"Track Name\" or \"title\"")
         tracks = []

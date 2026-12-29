@@ -3,6 +3,7 @@
 One JSON request on standard input, NDJSON events on standard output. This tool reads
 track titles, artists, durations and Spotify IDs, searches song metadata and writes link
 lists. It never retrieves recordings and never hands anything to the download queue.
+The "exports" action only lists playlist CSV files at the top level of the download folder.
 """
 import csv
 import errno
@@ -28,6 +29,10 @@ LIMIT = 2 * 1024 * 1024
 SESSION_LIMIT = 64 * 1024 * 1024
 STATUS_LIMIT = 200
 PANEL_LIMIT = 512 * 1024
+EXPORT_PREFIX = 64 * 1024  # bytes read to recognise a playlist export by its header
+EXPORT_SCAN = 50           # most recently modified CSV files examined
+EXPORT_LIMIT = 5           # exports returned
+EXPORT_BYTES = 4 * spotify.MAX_FILE  # read in full per listing, over all recognised files
 VERSION = 1
 SAVE_EVERY = 20       # results
 SAVE_SECONDS = 3.0
@@ -40,6 +45,7 @@ COLUMNS = ("position", "title", "artists", "duration", "spotify_link", "status",
 SESSION_ID = re.compile(r"[0-9a-f]{16}")
 VIDEO_ID = re.compile(r"[0-9A-Za-z_-]{11}")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+USER_DIR = re.compile(r'XDG_DOWNLOAD_DIR\s*=\s*"(.*)"')
 ERRORS = (ValueError, TypeError, AttributeError, KeyError, IndexError, OSError, ImportError,
           sqlite3.Error, RecursionError)
 
@@ -537,7 +543,110 @@ def export(request, emit, cancelled):
     return {"path": os.path.join(folder, name), "format": form, "rows": len(data), "skipped": skipped}
 
 
-ACTIONS = {"status": status, "import": import_, "show": show, "match": match, "select": select, "export": export}
+def download_dir():
+    """The desktop download directory: what main.default_dest() gets from `xdg-user-dir DOWNLOAD`,
+    read from user-dirs.dirs directly so this module starts no other program."""
+    home = Path.home()
+    base = os.environ.get("XDG_CONFIG_HOME", "")
+    config = (Path(base) if base else home / ".config") / "user-dirs.dirs"
+    path = os.environ.get("XDG_DOWNLOAD_DIR", "")
+    try:
+        with open(config, "rb") as source:
+            lines = source.read(EXPORT_PREFIX).decode("utf-8", "replace").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:  # like the shell, the last assignment wins
+        found = USER_DIR.fullmatch(line.strip())
+        if found:
+            value = re.sub(r"\\(.)", r"\1", found.group(1))
+            path = str(home) + value[5:] if value == "$HOME" or value.startswith("$HOME/") else value
+    if os.path.isabs(path) and "\0" not in path and Path(path) != home:
+        return path
+    return str(home / "Downloads")
+
+
+def recent_csv(folder, since, cancelled):
+    """(mtime_ns, name) of the regular .csv files directly in the open folder; links are skipped."""
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if cancelled():
+                raise Cancelled()
+            name = entry.name
+            if (not name.lower().endswith(".csv") or name.startswith(".") or len(name.encode("utf-8", "replace")) > 255
+                    or CONTROL.search(name) or not name.isprintable()):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= spotify.MAX_FILE and info.st_mtime >= since:
+                yield info.st_mtime_ns, name
+
+
+def read_export(folder, name, room=None):
+    """Track count and modification time of one playlist export, or None when it is not one.
+
+    Only the first EXPORT_PREFIX bytes are read unless the header names a title and a
+    Spotify ID column; the rest is then parsed exactly as an import would parse it.
+    room is a one-item list of the bytes this listing may still read in full: a file
+    that no longer fits is skipped, and one that is read is taken off it."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except OSError:
+        return None
+    try:
+        with open(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > spotify.MAX_FILE:
+                return None
+            data = source.read(EXPORT_PREFIX)
+            head = data.decode("utf-8-sig", "replace")
+            if "\0" in head or not {"title", "spotify_id"} <= spotify.csv_fields(head):
+                return None
+            if room is not None:
+                if info.st_size > room[0]:
+                    return None
+                room[0] -= info.st_size
+            data += source.read(spotify.MAX_FILE + 1 - len(data))
+        if len(data) > spotify.MAX_FILE:
+            return None
+        tracks = spotify.read_csv(data.decode("utf-8-sig"))[1]
+    except ERRORS:
+        return None
+    if not any(track["spotify_id"] for track in tracks):  # a table with an "id" column is not a playlist
+        return None
+    return {"modified": int(info.st_mtime), "tracks": len(tracks)}
+
+
+def exports(request, emit, cancelled):
+    """Playlist CSV exports at the top level of the download folder, newest first. No network."""
+    since = request.get("since", 0)
+    if isinstance(since, bool) or not isinstance(since, (int, float)) or not 0 <= since < 1e12:
+        raise ValueError("since must be a time in seconds")
+    path = os.path.realpath(download_dir())
+    found = []
+    room = [EXPORT_BYTES]
+    try:
+        folder = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return {"folder": text(path, 4096), "exports": found}  # no download folder yet: nothing to list
+    try:
+        for _, name in heapq.nlargest(EXPORT_SCAN, recent_csv(folder, since, cancelled)):
+            if cancelled():
+                raise Cancelled()
+            full = os.path.join(path, name)
+            entry = read_export(folder, name, room) if text(full, 4096) == full else None
+            if entry:
+                found.append({"path": full, "name": name, **entry})
+                if len(found) >= EXPORT_LIMIT:
+                    break
+    finally:
+        os.close(folder)
+    return {"folder": text(path, 4096), "exports": found}
+
+
+ACTIONS = {"status": status, "import": import_, "show": show, "match": match, "select": select, "export": export,
+           "exports": exports}
 
 
 # ---- protocol ------------------------------------------------------------------------
