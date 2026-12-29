@@ -24,7 +24,6 @@ Ui.Panel {
   readonly property var options: compatible(Object.assign({}, baseOptions, sitePatch))
   property bool watchClipboard: false
   property bool reordering: false
-  readonly property var queued: pending.filter(j => j.status === "queued")
   property string access: ""
   property bool drm: false
   readonly property bool protectedOnly: drm && formats.length === 0
@@ -44,29 +43,27 @@ Ui.Panel {
     return safe
   }
 
-  property var jobs: []
+  property var snapshot: ({items: [], pending: 0, active: 0, history: 0, total: 0, rate: 0})
+  property int pageOffset: 0
+  readonly property string section: page === "history" ? "history" : "queue"
+  readonly property string query: section === "history" ? search.text.trim() : ""
+  readonly property var listArgs: ["list", "--section", section, "--offset", String(pageOffset), "--search=" + query]
+  readonly property var jobs: snapshot.section === section && snapshot.query === query && snapshot.offset === pageOffset
+    ? snapshot.items : []
   property string failure: ""
   property string page: "queue"
   property int concurrency: 2
-  property int pageLimit: 20
   property var samples: []
-  readonly property real rate: running.reduce((sum, job) => sum + Math.max(0, Number(job.speed_bps) || 0), 0)
-  readonly property var matches: {
-    const term = search.text.trim().toLowerCase()
-    return term ? history.filter(j => [j.title, j.path, j.status, j.url].join(" ").toLowerCase().includes(term)) : history
-  }
+  readonly property real rate: snapshot.rate
   property var formats: []
   property string formatId: ""
   property string inspectedTitle: ""
   property var presets: ({})
   property var stats: ({})
   property bool confirmClear: false
-  readonly property var pending: jobs.filter(j => ["queued", "running", "paused"].includes(j.status))
-  readonly property var history: jobs.filter(j => ["completed", "failed", "cancelled"].includes(j.status))
-  readonly property var running: pending.filter(j => j.status === "running")
-  readonly property bool busy: pending.some(j => j.status !== "paused")
-  readonly property string barStatus: running.length === 1 && running[0].progress > 0 && running[0].phase === "downloading"
-    ? Commons.I18n.formatNumber(running[0].progress, 0) + "%" : Commons.I18n.formatNumber(pending.length)
+  readonly property bool busy: !!snapshot.busy
+  readonly property string barStatus: snapshot.progress > 0
+    ? Commons.I18n.formatNumber(snapshot.progress, 0) + "%" : Commons.I18n.formatNumber(snapshot.pending)
   readonly property string link: urlField.text.trim()
   readonly property bool media: ["video", "video-only", "audio"].includes(options.mode)
   readonly property var submission: formatId && media ? Object.assign({}, options, {format_id: formatId}) : options
@@ -111,8 +108,14 @@ Ui.Panel {
 
   function refresh() {
     if (reordering) return
-    if (!listing.running) listing.run(["list"])
+    if (!listing.running) listing.run(listArgs)
     else reload.restart()
+  }
+
+  function goToPage(offset) {
+    pageOffset = offset
+    scroll.contentY = 0
+    reload.restart()
   }
 
   function invoke(args) {
@@ -170,7 +173,7 @@ Ui.Panel {
   onPageChanged: {
     reordering = false
     confirmClear = false
-    scroll.contentY = 0
+    goToPage(0)
     if (page === "automation") automation.refresh()
     if (page === "history") statistics.run(["stats"])
   }
@@ -202,11 +205,14 @@ Ui.Panel {
   JsonCommand {
     id: listing
     onSuccess: function(result) {
-      if (root.reordering || !Array.isArray(result)) return
-      const count = root.history.length
-      root.jobs = result
-      root.samples = root.running.length ? root.samples.slice(-39).concat([root.rate]) : []
-      if (root.page === "history" && root.history.length !== count) statistics.run(["stats"])
+      if (root.reordering || JSON.stringify(request) !== JSON.stringify(root.listArgs)) return
+      const changed = result.history !== root.snapshot.history || result.latest !== root.snapshot.latest
+      result.section = root.section
+      result.query = root.query
+      root.pageOffset = result.offset
+      root.snapshot = result
+      root.samples = result.active ? root.samples.slice(-39).concat([root.rate]) : []
+      if (root.page === "history" && changed) statistics.run(["stats"])
     }
     onFailure: message => root.failure = message
   }
@@ -307,8 +313,8 @@ Ui.Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "\uf019" + (root.pending.length && !root.bar?.vertical ? "  " + root.barStatus : "")
-    tooltipText: root.pending.length ? strings.t("tooltip").arg(root.running.length).arg(root.pending.length) : "yt-dlp"
+    text: "\uf019" + (root.snapshot.pending && !root.bar?.vertical ? "  " + root.barStatus : "")
+    tooltipText: root.snapshot.pending ? strings.t("tooltip").arg(root.snapshot.active).arg(root.snapshot.pending) : "yt-dlp"
     onPressed: root.toggle()
   }
 
@@ -374,7 +380,7 @@ Ui.Panel {
             Layout.minimumWidth: 0
             Layout.columnSpan: modelData === "preferences" ? 2 : 1
             selected: root.page === modelData
-            text: strings.t(modelData) + (modelData === "queue" && root.pending.length ? "  " + root.pending.length : "")
+            text: strings.t(modelData) + (modelData === "queue" && root.snapshot.pending ? "  " + root.snapshot.pending : "")
             onClicked: root.page = modelData
           }
         }
@@ -503,7 +509,7 @@ Ui.Panel {
           visible: root.page === "queue"
           Layout.fillWidth: true
           Label {
-            text: root.pending.length ? strings.t("active").arg(root.running.length).arg(root.concurrency) : strings.t("empty")
+            text: root.snapshot.pending ? strings.t("active").arg(root.snapshot.active).arg(root.concurrency) : strings.t("empty")
             opacity: 0.8
           }
           Label { Layout.fillWidth: false; text: strings.t("parallel") }
@@ -524,7 +530,7 @@ Ui.Panel {
             wrapMode: Text.Wrap
           }
           Action {
-            visible: root.history.length > 0
+            visible: root.snapshot.history > 0
             text: strings.t(root.confirmClear ? "confirm" : "clear")
             onClicked: {
               if (root.confirmClear) root.invoke(["clear"])
@@ -533,7 +539,7 @@ Ui.Panel {
           }
         }
         RowLayout {
-          visible: root.page === "queue" && root.running.length > 0
+          visible: root.page === "queue" && root.snapshot.active > 0
           Layout.fillWidth: true
           Label {
             Layout.fillWidth: false
@@ -560,22 +566,22 @@ Ui.Panel {
         }
         Ui.TextField {
           id: search
-          visible: root.page === "history" && root.history.length > 0
+          visible: root.page === "history" && root.snapshot.history > 0
           Layout.fillWidth: true
           placeholderText: strings.t("searchHistory")
           maximumLength: 256
-          onTextChanged: root.pageLimit = 20
+          onTextChanged: root.goToPage(0)
         }
         Repeater {
           id: rows
-          readonly property var items: root.page === "history" ? root.matches : root.page === "queue" ? root.pending : []
-          model: Math.min(rows.items.length, root.pageLimit)
+          readonly property var items: root.page === "history" || root.page === "queue" ? root.jobs : []
+          model: rows.items.length
           delegate: JobRow {
             required property int index
             Layout.fillWidth: true
             job: rows.items[index] || ({status: "queued"})
             catalog: strings
-            queueIndex: root.queued.findIndex(j => j.id === job.id)
+            queueIndex: job.queueIndex ?? -1
             onReorderStarted: root.reordering = true
             onReorderEnded: {
               root.reordering = false
@@ -588,10 +594,24 @@ Ui.Panel {
             }
           }
         }
-        Action {
-          visible: rows.items.length > root.pageLimit
-          text: strings.t("more")
-          onClicked: root.pageLimit += 20
+        RowLayout {
+          visible: rows.items.length > 0 && root.snapshot.total > root.snapshot.limit
+          Layout.fillWidth: true
+          Action {
+            text: "←"
+            enabled: root.pageOffset > 0
+            onClicked: root.goToPage(Math.max(0, root.pageOffset - root.snapshot.limit))
+          }
+          Label {
+            Layout.fillWidth: true
+            horizontalAlignment: Text.AlignHCenter
+            text: (root.pageOffset + 1) + "–" + (root.pageOffset + rows.items.length) + " / " + root.snapshot.total
+          }
+          Action {
+            text: "→"
+            enabled: root.pageOffset + rows.items.length < root.snapshot.total
+            onClicked: root.goToPage(root.pageOffset + root.snapshot.limit)
+          }
         }
         RowLayout {
           visible: root.page === "advanced"

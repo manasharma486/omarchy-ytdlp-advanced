@@ -17,7 +17,20 @@ from contextlib import closing
 
 BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 STALL_SECONDS = 90
+IDLE_SECONDS = 10 * 60
+LONG_IDLE_SECONDS = 60 * 60
+MAX_RUN_SECONDS = 7 * 86400
 BACKOFF_SECONDS = 5
+MAX_PENDING = 500
+MAX_PATHS = 2000
+PAGE_SIZE = 20
+# Include only valid rows in the covering index. In particular, never sort the
+# potentially large JSON blobs containing playlist paths to produce a page.
+_STATE = "CASE WHEN json_valid(data) THEN CASE WHEN json_extract(data,'$.id')=id THEN json_extract(data,'$.status') END END"
+_FINISHED = "CASE WHEN json_valid(data) THEN coalesce(json_extract(data,'$.finished'),0) END"
+_LIVE = "CASE WHEN json_valid(data) THEN json_extract(data,'$.options.live') END"
+_PENDING = "('running','paused','queued')"
+_HISTORY = "('completed','failed','cancelled')"
 TERMINAL = ("completed", "failed", "cancelled")
 SOURCES = {
     "pause": ("queued", "running"), "resume": ("paused",),
@@ -46,6 +59,9 @@ def _connect(root):
     db = sqlite3.connect(file, timeout=10)
     db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, pos INTEGER, data TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS settings (concurrency INTEGER)")
+    db.execute(f"CREATE INDEX IF NOT EXISTS queued_slots ON jobs (pos,{_LIVE},id) WHERE {_STATE}='queued'")
+    db.execute("CREATE INDEX IF NOT EXISTS jobs_order ON jobs (pos)")
+    db.execute(f"CREATE INDEX IF NOT EXISTS queue_summary ON jobs ({_STATE},pos,{_FINISHED},id)")
     return db
 
 
@@ -57,22 +73,20 @@ def _save(db, job):
     db.execute("UPDATE jobs SET data=? WHERE id=?", (json.dumps(job), job["id"]))
 
 
-def _rows(db, active=False):
-    sql = "SELECT id,pos,data FROM jobs WHERE json_valid(data)"
-    if active:
-        sql += " AND json_extract(data,'$.status') IN ('queued','running')"
-    for key, pos, raw in db.execute(sql + " ORDER BY pos"):
-        job = json.loads(raw)
-        if isinstance(job, dict) and job.get("id") == key and "status" in job:
-            yield pos, job
+def _rows(db):
+    for pos, raw in db.execute(f"SELECT pos,data FROM jobs INDEXED BY jobs_order WHERE {_STATE} IS NOT NULL ORDER BY pos"):
+        yield pos, json.loads(raw)
+
+
+def _has_work(db):
+    return db.execute(f"SELECT 1 FROM jobs WHERE {_STATE} IN ('queued','running') LIMIT 1").fetchone() is not None
 
 
 def _prune(db, retain=200):
-    return db.execute("""
+    return db.execute(f"""
         DELETE FROM jobs WHERE id IN (
-            SELECT id FROM jobs WHERE json_valid(data)
-            AND json_extract(data,'$.status') IN ('completed','failed','cancelled')
-            ORDER BY json_extract(data,'$.finished') DESC LIMIT -1 OFFSET ?
+            SELECT id FROM jobs WHERE {_STATE} IN {_HISTORY}
+            ORDER BY {_FINISHED} DESC, pos LIMIT -1 OFFSET ?
         )""", (retain,)).rowcount
 
 
@@ -88,7 +102,116 @@ def _reset(job):
                paths=[], path="", error="", message="", bytes=0, item=0, count=0, finished=0)
 
 
-def _command(db, command, url=None, options=None, job_id=None, direction=None):
+def _require_room(db, requested):
+    # dispatch holds BEGIN IMMEDIATE until insertion/retry commits. Competing
+    # browser, scheduler and CLI producers cannot reserve the same last slot.
+    pending, = db.execute(f"SELECT count(*) FROM jobs WHERE {_STATE} IN {_PENDING}").fetchone()
+    remaining = max(0, MAX_PENDING - pending)
+    if requested > remaining:
+        raise ValueError(f"Queue limit is {MAX_PENDING} pending jobs. {remaining} slots available. "
+                         "Wait for jobs to finish or cancel pending jobs.")
+
+
+def iter_jobs():
+    """Stream full records for local automation and duplicate checks, independent of UI pages."""
+    state = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"
+    with closing(_connect(Path(state) / "madn.ytdlp")) as db:
+        for _, job in _rows(db):
+            yield job
+
+
+def _summary(job):
+    # Keep action targets exact. Never pass a shortened filename to Studio.
+    def text(key, size):
+        value = job.get(key)
+        return value[:size] if isinstance(value, str) else ""
+
+    path = job.get("path") or ""
+    result = {k: job.get(k, 0) for k in ("progress", "created", "speed_bps", "item", "count")
+              if isinstance(job.get(k, 0), (int, float))}
+    result.update(id=job["id"], status=job["status"], title=text("title", 512),
+                  url=text("url", 2048), phase=text("phase", 40), speed=text("speed", 64),
+                  eta=text("eta", 64), error=text("error", 1024), message=text("message", 512),
+                  drm=bool(job.get("drm")), access=text("access", 40),
+                  path=path if isinstance(path, str) and len(path) <= 4096 else "",
+                  options={"mode": str(job.get("options", {}).get("mode", "video"))[:64]})
+    return result
+
+
+def _counts(db):
+    return dict(db.execute(f"SELECT {_STATE},count(*) FROM jobs INDEXED BY queue_summary GROUP BY 1"))
+
+
+def _page(db, offset, limit, section, search):
+    if type(offset) is not int or not 0 <= offset <= 2147483647 or type(limit) is not int or not 1 <= limit <= PAGE_SIZE:
+        raise ValueError("Use a nonnegative offset and a limit from 1 to 20")
+    if section not in ("all", "queue", "history") or not isinstance(search, str) or len(search) > 256:
+        raise ValueError("Invalid queue section or search")
+    order = "pos"
+    if section == "all":
+        where = f"{_STATE} IS NOT NULL"
+        order = f"({_STATE} IN {_HISTORY}), CASE WHEN {_STATE} IN {_HISTORY} THEN {_FINISHED} END DESC, pos"
+    elif section == "queue":
+        where = f"{_STATE} IN {_PENDING}"
+    else:
+        where = f"{_STATE} IN {_HISTORY}"
+        order = f"{_FINISHED} DESC, pos"
+        if search:
+            term = search.casefold()
+            db.create_function("matches_job", 4, lambda *parts: term in " ".join(str(p or "") for p in parts).casefold())
+            where += " AND matches_job(" + ",".join(
+                f"json_extract(data,'$.{k}')" for k in ("title", "path", "status", "url")) + ")"
+    source = f"FROM jobs INDEXED BY queue_summary WHERE {where}"
+    if section != "all":
+        counts = _counts(db)
+        history = sum(counts.get(s, 0) for s in TERMINAL)
+        active = counts.get("running", 0)
+        queued = counts.get("queued", 0)
+        pending = active + queued + counts.get("paused", 0)
+        total = pending if section == "queue" else history
+        if section == "history" and search:
+            total = db.execute("SELECT count(*) " + source).fetchone()[0]
+        offset = min(offset, max(0, (total - 1) // limit * limit))
+    keys = db.execute(f"SELECT id,pos {source} ORDER BY {order} LIMIT ? OFFSET ?", (limit, offset))
+    items = []
+    rank = 0
+    for key, pos in keys:
+        if not items and section == "queue" and offset:
+            rank = db.execute(f"SELECT count(*) FROM jobs WHERE {_STATE}='queued' AND pos<?", (pos,)).fetchone()[0]
+        job = _get(db, key)
+        # Preserve ordinary CLI records. Even maximally escaped rows fit the
+        # wrapper's 4 MiB response budget across all 20 records.
+        if section == "all" and len(json.dumps(job)) <= 128 * 1024:
+            items.append(job)
+            continue
+        row = _summary(job)
+        if section == "all":
+            row["summary"] = True
+        if job["status"] == "queued":
+            row["queueIndex"] = rank
+            rank += 1
+        items.append(row)
+    if section == "all":
+        return items
+    speed, progress = db.execute(f"""
+        SELECT sum(json_extract(data,'$.speed_bps')),
+               max(CASE WHEN json_extract(data,'$.phase')='downloading' THEN json_extract(data,'$.progress') END)
+        FROM jobs WHERE {_STATE}='running'""").fetchone()
+    latest = db.execute(f"SELECT id FROM jobs WHERE {_STATE} IN {_HISTORY} ORDER BY {_FINISHED} DESC,pos LIMIT 1").fetchone()
+    return dict(items=items, offset=offset, limit=limit, total=total, pending=pending, history=history,
+                latest=latest[0] if latest else "", active=active, busy=bool(queued or active),
+                rate=speed or 0, progress=progress if active == 1 and progress else 0)
+
+
+def _get(db, job_id):
+    row = db.execute(f"SELECT data FROM jobs WHERE id=? AND {_STATE} IS NOT NULL", (job_id,)).fetchone()
+    if not row:
+        raise ValueError("No such job")
+    return json.loads(row[0])
+
+
+def _command(db, command, url=None, options=None, job_id=None, direction=None, urls=None,
+             offset=0, limit=PAGE_SIZE, section="all", search=""):
     if command == "settings":
         if options:
             n = options.get("concurrency")
@@ -97,35 +220,40 @@ def _command(db, command, url=None, options=None, job_id=None, direction=None):
             db.execute("DELETE FROM settings")
             db.execute("INSERT INTO settings VALUES (?)", (n,))
         return {"concurrency": _concurrency(db)}
-    if command == "add":
+    if command in ("add", "add_batch"):
         from download import build_args
         options = {} if options is None else options
-        build_args(url, options)
-        job = dict(id=uuid.uuid4().hex, created=time.time(), url=url, title="", options=options)
-        _reset(job)
-        db.execute("INSERT INTO jobs SELECT ?,coalesce(max(pos),0)+1,? FROM jobs",
-                   (job["id"], json.dumps(job)))
-        return job
+        links = [url] if command == "add" else urls
+        _require_room(db, len(links))
+        position, = db.execute("SELECT coalesce(max(pos),0) FROM jobs INDEXED BY jobs_order").fetchone()
+        ids = []
+        for index, link in enumerate(links, 1):
+            build_args(link, options)
+            job = dict(id=uuid.uuid4().hex, created=time.time(), url=link, title="", options=options)
+            _reset(job)
+            db.execute("INSERT INTO jobs VALUES (?, ?, ?)", (job["id"], position + index, json.dumps(job)))
+            if command == "add":
+                return job
+            ids.append(job["id"])
+        return ids
     if command == "clear":
         return {"removed": _prune(db, 0)}
-    rows = list(_rows(db))
     if command == "list":
-        pending = [j for _, j in rows if j["status"] not in TERMINAL]
-        history = [j for _, j in rows if j["status"] in TERMINAL]
-        return pending + sorted(history, key=lambda j: j.get("finished", 0), reverse=True)
+        return _page(db, offset, limit, section, search)
     if command == "stats":
-        statuses = [j["status"] for _, j in rows]
-        return dict(total=len(rows), active=statuses.count("running"),
-                    **{s: statuses.count(s) for s in ("queued", "paused", *TERMINAL)})
-    job = next((j for _, j in rows if j["id"] == job_id), None)
-    if not job:
-        raise ValueError("No such job")
+        counts = _counts(db)
+        return dict(total=sum(counts.get(s, 0) for s in ("running", "queued", "paused", *TERMINAL)),
+                    active=counts.get("running", 0),
+                    **{s: counts.get(s, 0) for s in ("queued", "paused", *TERMINAL)})
+    job = _get(db, job_id)
+    if command == "get":
+        return job
     if job["status"] not in SOURCES[command]:
         raise ValueError(f"Cannot {command} a {job['status']} job")
     if command == "remove":
         db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
     elif command == "move":
-        queue = [(pos, j["id"]) for pos, j in rows if j["status"] == "queued"]
+        queue = db.execute(f"SELECT pos,id FROM jobs WHERE {_STATE}='queued' ORDER BY pos").fetchall()
         i = next(i for i, (_, key) in enumerate(queue) if key == job_id)
         if direction in ("up", "down"):
             k = max(0, min(len(queue) - 1, i + (1 if direction == "down" else -1)))
@@ -146,6 +274,7 @@ def _command(db, command, url=None, options=None, job_id=None, direction=None):
             job.pop("pid", None)
             job.pop("start_ticks", None)
         if command == "retry":
+            _require_room(db, 1)
             _reset(job)
         else:
             _status(job, {"pause": "paused", "cancel": "cancelled", "resume": "queued"}[command])
@@ -233,14 +362,15 @@ class Stalled(Exception):
     pass
 
 
-def _writes(pid):
-    """aria2c does not reliably emit yt-dlp progress. Check actual write activity."""
+def _writes(pid, processing=False):
+    """Observe writes by aria2c/FFmpeg, plus reads during analysis passes."""
+    counters = ("write_bytes:", "rchar:") if processing else ("write_bytes:",)
     try:
         children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
         total = 0
         for child in [pid, *children[:16]]:
             for line in Path(f"/proc/{child}/io").read_text().splitlines():
-                if line.startswith("write_bytes:"):
+                if line.startswith(counters):
                     total += int(line.split()[1])
         return total
     except (OSError, ValueError, IndexError):
@@ -323,8 +453,14 @@ class Download:
                     or _scratch_key(info) != owned.get(group)):
                 raise ValueError("Invalid transfer folder")
             args[-2:-2] = ["--paths", "temp:" + str(self.scratch)]
-        self.last_change = time.monotonic()
-        self.sampled = self.last_change
+        # Timing starts when the worker claims a due job, never while queued.
+        self.waiting = bool(options.get("live") or options.get("wait_for_video"))
+        self.start_limit = (LONG_IDLE_SECONDS if self.waiting or options.get("playlist") else IDLE_SECONDS)
+        if self.waiting:
+            self.start_limit = max(self.start_limit, _number(options.get("wait_for_video")) + IDLE_SECONDS)
+        self.start_limit += self.sleep_max
+        self.launched = self.last_change = self.sampled = time.monotonic()
+        self.deadline = self.launched + self.start_limit + MAX_RUN_SECONDS + _number(options.get("duration"))
         self.writes = None
         self.protocol = ""
         self.inhibitor = None
@@ -373,20 +509,34 @@ class Download:
 
     def watchdog(self):
         job = self.job
-        if not self.recoverable or job["phase"] != "downloading":
-            return
+        phase = job["phase"]
         now = time.monotonic()
+        # No stream of duplicate progress messages or incidental I/O can keep
+        # an attempt running forever. Scheduled recordings get their full window.
+        if now >= self.deadline:
+            raise ValueError("Download exceeded the maximum runtime. Retry to continue.")
+        if phase == "starting" and self.waiting and now >= self.launched + self.start_limit:
+            raise ValueError("Recording did not start within its waiting period")
         if now - self.sampled >= 2:
             self.sampled = now
-            writes = _writes(self.proc.pid)
+            writes = _writes(self.proc.pid, phase == "processing")
             if writes is not None and self.writes is not None and writes > self.writes:
                 self.last_change = now
             self.writes = writes
+        recover = self.recoverable and phase == "downloading"
         # yt-dlp can sleep before each stream in a video plus audio pair.
-        if now - self.last_change < STALL_SECONDS + self.sleep_max:
+        if phase == "starting":
+            limit = self.start_limit
+        elif phase == "processing":
+            limit = LONG_IDLE_SECONDS
+        else:
+            limit = (STALL_SECONDS if recover else IDLE_SECONDS) + self.sleep_max
+        if now - self.last_change < limit:
             return
         if self.error and access_error(self.error)["access"] != "unknown":
             raise ValueError(self.error)
+        if not recover:
+            raise ValueError(f"Job stalled while {phase}. Retry to continue.")
         if job.get("recovery"):
             raise ValueError("Transfer stalled after recovery. Check the connection and retry.")
         self.switch()
@@ -406,6 +556,9 @@ class Download:
         if not key.startswith("MADN_"):
             return
         if key == "MADN_PROCESSING":
+            if job["phase"] != "processing":
+                self.last_change = time.monotonic()
+                self.writes = None
             job.update(phase="processing", speed="", speed_bps=0, eta="")
             return
         try:
@@ -415,27 +568,47 @@ class Download:
         if key == "MADN_PROGRESS" and isinstance(value, list) and len(value) >= 3:
             pct, speed, eta, size, bps = (value + [0, 0])[:5]
             match = re.search(r"[0-9]+(?:\.[0-9]+)?", str(pct))
-            if _number(size) != job.get("bytes"):
+            if job["phase"] != "downloading" or _number(size) != job.get("bytes"):
                 self.last_change = time.monotonic()
             job.update(phase="downloading", speed=str(speed or "").strip(), eta=str(eta or "").strip(),
                        progress=min(100, float(match[0])) if match else 0,
                        bytes=_number(size), speed_bps=_number(bps))
         elif key == "MADN_TITLE" and isinstance(value, str):
+            if job["phase"] != "downloading" or value != job.get("title"):
+                self.last_change = time.monotonic()
+                self.writes = None
             job.update(title=value, phase="downloading")
-            self.last_change = time.monotonic()
         elif key == "MADN_PROTOCOL" and isinstance(value, str):
             self.protocol = value
         elif key == "MADN_ITEM" and isinstance(value, list) and len(value) == 2:
+            if _number(value[0]) != job.get("item"):
+                self.last_change = time.monotonic()
             job.update(item=_number(value[0]), count=_number(value[1]))
         elif key == "MADN_PATH" and isinstance(value, str):
-            job["path"] = value
-            if len(job["paths"]) < 2000:
-                job["paths"].append(value)
+            self._record_paths([value], job["paths"])
         elif key in ("MADN_SUBS", "MADN_THUMB") and isinstance(value, list):
-            self.paths.extend(p for p in value if isinstance(p, str) and p)
+            self._record_paths(value, self.paths)
             if self.paths:
-                job["path"] = self.paths[-1]
-                job["paths"] = self.paths[:2000]
+                job["paths"] = self.paths.copy()
+
+    def _record_paths(self, values, retained):
+        # Preserve the last actual file for Open even after the history cap.
+        for path in values:
+            if not isinstance(path, str) or not path or "\0" in path or len(path.encode("utf-8", "surrogatepass")) >= 4096:
+                continue
+            self.job["path"] = path
+            if len(retained) < MAX_PATHS:
+                retained.append(path)
+
+    def signal_group(self, sig):
+        # The worker alone owns this unreaped start_new_session child, so the
+        # group ID cannot be reused. Stored jobs still need _signal's identity
+        # checks. A transient /proc failure must not disable this watchdog.
+        if self.proc.returncode is None:
+            try:
+                os.killpg(self.proc.pid, sig)
+            except ProcessLookupError:
+                pass
 
     def tick(self, cancelled):
         job = self.job
@@ -445,21 +618,18 @@ class Download:
             self.inhibitor = None
         if cancelled:
             if self.stopping is None:
-                _signal(job, signal.SIGTERM)
+                self.signal_group(signal.SIGTERM)
                 self.stopping = time.monotonic()
             # Keep the leader unreaped while signalling its group to avoid PID reuse.
             if time.monotonic() - self.stopping < .75:
                 return False
-            _signal(job, signal.SIGKILL)
+            self.signal_group(signal.SIGKILL)
         # Read after checking for exit, so a final path written just before
         # exit is still consumed if it arrived between two ticks.
-        if (job["options"].get("live") and job["phase"] == "starting"
-                and time.time() - job["started"] > 3600):
-            raise ValueError("Recording did not start within one hour")
         if self.proc.returncode is None and os.waitid(
                 os.P_PID, self.proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
             # The zombie still owns its PID, so any surviving helpers are ours.
-            _signal(job, signal.SIGKILL)
+            self.signal_group(signal.SIGKILL)
             self.proc.wait()
         code = self.proc.returncode
         for _ in range(16):
@@ -471,7 +641,15 @@ class Download:
             for line in lines:
                 self._line(line.decode("utf-8", "replace").strip())
         else:
-            return False
+            # Busy stdout must not starve the watchdog. An exited process can
+            # have more than one tick of buffered output to drain.
+            if code is not None:
+                if cancelled or time.monotonic() >= self.deadline:
+                    self.proc.stdout.close()
+                    if cancelled:
+                        return True
+                    raise ValueError("Download output exceeded the maximum runtime")
+                return False
         if code is None:
             if not cancelled:
                 self.watchdog()
@@ -496,7 +674,7 @@ class Download:
             with warnings.catch_warnings(record=True) as messages:
                 warnings.simplefilter("always")
                 outputs = finish_transcripts(job["options"], job["started"], self.paths)
-                job.update(path=outputs[-1], paths=outputs[:2000])
+                job.update(path=outputs[-1], paths=outputs[:MAX_PATHS])
             job["message"] = " ".join(str(w.message) for w in messages)
         elif self.mode in ("subtitles", "thumbnail", "metadata"):
             if not job["path"] or not Path(job["path"]).is_file():
@@ -518,8 +696,12 @@ def _claim(lock):
 
 def _stop(child):
     if child.proc.returncode is None:
-        _signal(child.job, signal.SIGKILL)
-        child.proc.wait()
+        child.signal_group(signal.SIGKILL)
+        try:
+            child.proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            # A kernel I/O wait may delay SIGKILL. Keep other slots moving.
+            pass
     child.proc.stdout.close()
 
 
@@ -557,10 +739,10 @@ def _worker(db, lock):
             started = {}
             try:
                 # Drain outputs and convert transcripts without holding a write lock.
-                rows = {j["id"]: j for _, j in _rows(db, active=True)}
+                running = {key for key, in db.execute(f"SELECT id FROM jobs WHERE {_STATE}='running'")}
                 for key, child in list(active.items()):
                     job = child.job
-                    cancelled = rows.get(key, {}).get("status") != "running"
+                    cancelled = key not in running
                     try:
                         done = child.tick(cancelled)
                     except Stalled as stalled:
@@ -588,17 +770,24 @@ def _worker(db, lock):
                 flush = time.monotonic() - last_flush >= .5
                 with db:
                     db.execute("BEGIN IMMEDIATE")
-                    rows = {j["id"]: j for _, j in _rows(db, active=True)}
+                    # Snapshot only identifiers before changing statuses. Read payloads
+                    # one at a time and stop scheduling once both pools are full.
+                    rows = db.execute(f"SELECT id,NULL FROM jobs WHERE {_STATE}='running'").fetchall()
+                    rows.extend(db.execute(f"SELECT id,coalesce({_LIVE},0) FROM jobs INDEXED BY queued_slots "
+                                           f"WHERE {_STATE}='queued' ORDER BY pos"))
                     limit = _concurrency(db)
-                    for key, job in rows.items():
-                        if job["status"] == "running":
+                    failed = False
+                    for key, live in rows:
+                        if live is None:
                             if key in finished:
                                 _save(db, finished[key])
                                 committed.append(finished[key])
                             elif key in active:
-                                if flush and active[key].job != job:
+                                if flush and active[key].job != _get(db, key):
                                     _save(db, active[key].job)
                             else:
+                                job = _get(db, key)
+                                failed = True
                                 _recover(job)
                                 _status(job, "failed")
                                 job["error"] = "Worker interrupted. Retry to continue."
@@ -606,20 +795,23 @@ def _worker(db, lock):
                                 job.pop("start_ticks", None)
                                 _save(db, job)
                             continue
-                        if key in active or job.get("recovery_at", 0) > time.time():
+                        if key in active or len(active) + len(started) >= limit + 4:
                             continue
-                        live = bool(job["options"].get("live"))
                         used = sum(bool(c.job["options"].get("live")) == live
                                    for c in (*active.values(), *started.values()))
                         if used >= (4 if live else limit):
+                            continue
+                        job = _get(db, key)
+                        if job.get("recovery_at", 0) > time.time():
                             continue
                         try:
                             started[key] = Download(job)
                         except Exception as exc:
                             _status(job, "failed")
                             job["error"] = str(exc)
+                            failed = True
                         _save(db, job)
-                    if finished or any(j["status"] == "failed" for j in rows.values()):
+                    if finished or failed:
                         _prune(db)
                 active.update(started)
                 finished.clear()
@@ -635,7 +827,7 @@ def _worker(db, lock):
                     # Serialize the last check and handoff with concurrent add.
                     with db:
                         db.execute("BEGIN IMMEDIATE")
-                        if next(_rows(db, active=True), None) is None:
+                        if not _has_work(db):
                             fcntl.flock(lock, fcntl.LOCK_UN)
                             return {"started": True}
             except sqlite3.OperationalError:
@@ -663,7 +855,7 @@ def dispatch(command, **kwargs):
             db.execute("BEGIN IMMEDIATE")
             result = _command(db, command, **kwargs)
             # Also recover interrupted queues after logout/crash on the next poll.
-            if next(_rows(db, active=True), None) and _claim(lock):
+            if _has_work(db) and _claim(lock):
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 subprocess.Popen([sys.executable, str(Path(__file__).with_name("main.py")), "worker"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

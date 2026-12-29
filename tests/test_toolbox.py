@@ -13,7 +13,10 @@ class Tools(unittest.TestCase):
         self.path = Path(tmp.name) / "links.txt"
         self.path.write_text("https://example.com/a\nhttps://example.com/a\n")
         self.request = dict(action="preview", file=str(self.path), options={"dest":tmp.name})
-        mock = patch("batch.jobs.dispatch", side_effect=lambda action, **kw: [] if action == "list" else {"id":"1"})
+        listing = patch("batch.jobs.iter_jobs", return_value=[])
+        self.listing = listing.start()
+        self.addCleanup(listing.stop)
+        mock = patch("batch.jobs.dispatch", return_value=["1"])
         self.dispatch = mock.start()
         self.addCleanup(mock.stop)
 
@@ -25,14 +28,15 @@ class Tools(unittest.TestCase):
         self.path.write_text("https://other.example.org/a")
         with self.assertRaisesRegex(ValueError, "changed"):
             toolbox.run(self.request)
-        self.assertEqual(self.dispatch.call_count, 1)
+        self.listing.assert_called_once_with()
+        self.dispatch.assert_not_called()
 
     def test_paste_preview_then_queue(self):
         self.request.update(file="", links="https://example.org/b")
         result = toolbox.run(self.request)
         self.request.update(action="enqueue", signature=result["signature"])
         self.assertEqual(toolbox.run(self.request)["ids"], ["1"])
-        self.assertEqual(self.dispatch.call_args.kwargs["url"], "https://example.org/b")
+        self.assertEqual(self.dispatch.call_args.kwargs["urls"], ["https://example.org/b"])
 
     def test_rejects_unconfirmed_credentials(self):
         self.request["options"]["browser"] = "firefox"

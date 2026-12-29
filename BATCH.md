@@ -13,7 +13,7 @@ python3 batch.py watch --interval 2 --count 10
 
 The import validates every URL and the shared [download options](DOWNLOAD.md) locally before adding anything. Dry runs skip all additions. They report available space, accepted count and duplicate line numbers. The free-space threshold checks current capacity on the destination filesystem before import. It cannot predict remote media sizes or reserve space.
 
-The importer compares exact URLs and JSON options against the batch, active or paused jobs and retained successful history. Object key order is ignored. Failed and cancelled jobs can be tried again. Use `--duplicates` to allow repeated entries. Each addition is committed individually, so an interrupted run can leave a partial queue. Rerun with duplicate filtering enabled. Simultaneous imports can share the same initial history snapshot.
+The importer compares exact URLs and JSON options against the batch, active or paused jobs and retained successful history. Object key order is ignored. Failed and cancelled jobs can be tried again. Use `--duplicates` to allow repeated entries. The queue admits up to 500 pending jobs, including paused and running jobs. Accepted entries are added in one transaction. If the entire selection cannot fit, no entries are added. Wait for existing jobs to finish, cancel pending jobs, or submit fewer links. Simultaneous imports can share the same initial history snapshot.
 
 Search matches title, path, job ID or URL in retained history, ignoring case. Results omit source URLs and authentication options. Use `--status failed` or `--status cancelled` to narrow the results.
 

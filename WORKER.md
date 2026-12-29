@@ -8,9 +8,21 @@ python3 main.py inspect "$URL" --options '{}'
 python3 main.py move "$JOB_ID" 0
 ~~~
 
+## Queue capacity and paging
+
+New submissions and retries share 500 slots across queued, running and paused jobs. Resuming an existing job needs no extra slot. Existing larger queues stay accessible. A batch must fit as a whole after duplicate filtering. Finished history retains up to 200 jobs.
+
+`python3 main.py list` returns up to 20 jobs. Advance with `--offset 20`, `--offset 40` and so on. Use `--limit` from 1 to 20. Individual records over 128 KiB return a summary with `summary` set to true. File actions use the original stored job ID. Each job retains up to 2,000 output paths for reports and transcript conversion. Open uses the last reported valid file.
+
+`python3 main.py list --section queue` and `--section history` return a page of summaries and global counters. Add `--search "term"` to filter history before paging. The panel uses these summaries to keep large playlists out of the shell response.
+
 ## When a transfer stalls
 
-Enable `auto_recover` to give a single video or audio job one extra attempt after 90 seconds without progress or disk writes. The worker adds the configured maximum sleep interval to this timeout to allow for pauses between video and audio streams. It can also switch after a reported read timeout or connection reset during transfer. It monitors the transfer phase, so it will not interrupt extraction, postprocessing, playlists, scheduled streams, clips or subtitle-only jobs. The detector is an estimate. Sparse downloader progress and filesystems that do not report write counts can cause a slow transfer to look stalled.
+Every attempt has a watchdog, even when automatic recovery is off. Ordinary startup and transfer time out after 10 inactive minutes. Playlist startup and postprocessing allow an hour. A live or scheduled stream gets an hour to start, extended when the requested wait interval plus 10 minutes is longer. Startup and transfer allowances include the configured maximum sleep. Each attempt also has a seven-day runtime limit plus the startup allowance and requested recording duration. Queue waiting time does not count.
+
+When a timeout ends a job, the worker stops its process group and releases the slot. A failed job remains available for manual retry in History.
+
+Enable `auto_recover` to give a single video or audio job one extra attempt after 90 seconds without progress or disk writes. The worker adds the configured maximum sleep interval to this timeout to allow for pauses between video and audio streams. It can also switch after a reported read timeout or connection reset during transfer. Only eligible transfers get this early retry. The general watchdog still applies to every phase. The detector is an estimate. Sparse downloader progress and filesystems that do not report write counts can cause a slow transfer to look stalled.
 
 The worker stops the stalled process group, waits five seconds, then tries alternate settings. During this wait you can pause or cancel. Direct HTTP(S) jobs can switch from native downloading to aria2c if installed. Signed-in jobs and jobs with explicit chunk or throttling settings stay on the native path. Jobs already using aria2c and segmented streams fall back to conservative native settings. The retry uses one concurrent fragment, up to two aria2c connections and up to three internal yt-dlp retries. A second stall ends the job. Explicit access failures are never a reason to retry. Manual Retry resets the recovery allowance.
 

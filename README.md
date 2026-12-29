@@ -196,7 +196,7 @@ To create your own preset, set the base options, open **Advanced**, enter a name
 - The bar tooltip shows active and pending counts. A horizontal bar can show one download’s progress or the pending count. The panel shows slot usage, aggregate reported speed in MiB/s and a rolling 40-sample chart. Speed and ETA are estimates. External downloaders and concurrent fragments can produce incomplete readings.
 - Each row shows its title or link and status. During a transfer, look for the progress bar, current playlist item and total, speed and ETA. **Starting** and **Processing** cover work outside the transfer phase. Click a long title or message to expand it.
 - Drag a waiting job by its grip or use **↑** and **↓** to change waiting order. Running and paused jobs keep their positions. **Pause** holds a job, **Resume** returns it to the queue, and **Cancel** stops it. Resuming from existing data depends on the source and downloader.
-- **Show more** loads another 20 entries in Queue or History.
+- Use **←** and **→** to move between pages of 20 jobs in Queue or History. The bar shows the full pending count. Up to 500 queued, running and paused jobs share the limit. At capacity, let jobs finish or cancel pending ones before adding or retrying. Existing larger queues remain accessible.
 
 <details>
 <summary>View Manage active jobs · 1 screenshot</summary>
@@ -231,6 +231,7 @@ DASH and HLS use native downloading where supported. Actual speed depends on the
 
 - **Parallel fragments** accepts 1–16. **Retries** accepts 0–100 or `infinite` and applies to both regular and fragment retries with increasing delays. The default is 10. A missing fragment can fail a job.
 - **Rate limit** caps transfer speed in bytes per second, for example `5M`. **File size limit** skips individual transfers over a known size, for example `2G`. Unknown sizes can escape the check.
+- Every job has a stall timeout during startup, transfer and postprocessing. See [timeout values](WORKER.md#when-a-transfer-stalls).
 - **Recover stalls** allows one extra transfer attempt for eligible single media jobs. The worker watches for 90 seconds without progress or disk writes, allowing for configured delays. A timeout or reset can also trigger it. After a five-second pause it tries conservative settings and may switch downloaders. The retry may restart from the beginning. This excludes playlists, live jobs, clips and standalone captions. Access failures do not trigger recovery. See [worker behavior and partial files](WORKER.md).
 - **Prevent sleep** requests a system sleep inhibitor during the running job. System policy can override this. **After a file downloads** can do nothing, show a notification or open the containing folder. The worker opens each destination once per session.
 
@@ -375,7 +376,7 @@ python3 main.py pause "$JOB_ID"
 python3 main.py resume "$JOB_ID"
 ~~~
 
-Use `python3 main.py stats` for queue counts and `python3 main.py settings` to see the slot limit. Use `move` with `up`, `down` or a zero-based waiting position. The commands `cancel`, `retry`, `open`, `folder` and `remove` also take a job ID. `clear` removes finished history without the panel’s confirmation step. Use `default-dest` to print the default destination or `folders` with a path prefix for suggestions. See the [download option reference](DOWNLOAD.md) for JSON keys, values and additional examples.
+Use `python3 main.py list --offset 20` for the next page and `python3 main.py stats` for queue counts and `python3 main.py settings` to see the slot limit. Use `move` with `up`, `down` or a zero-based waiting position. The commands `cancel`, `retry`, `open`, `folder` and `remove` also take a job ID. `clear` removes finished history without the panel’s confirmation step. Use `default-dest` to print the default destination or `folders` with a path prefix for suggestions. See the [download option reference](DOWNLOAD.md) for JSON keys, values and additional examples.
 
 ![Queue settings, built-in presets and speed monitor](docs/screenshots/terminal.png)
 
@@ -584,7 +585,7 @@ Use **Tools → ZIP** to share or back up local media you are authorized to copy
 4. Press **Check space** to see available GiB on the destination filesystem. **Keep free (MiB)** sets a minimum before import. For example, `2048` requires 2 GiB free at that point. The check cannot predict final download sizes or reserve capacity.
 5. If browser sign-in, a cookie file, headers, proxy or referer is enabled, review every destination before allowing those settings for all links. Each job saves its URL and options locally. Use separate lists for sites that need different accounts or network settings.
 6. Press **Preview** to validate links and options locally. Check the site list, accepted and skipped counts, and available space. No new job is added during preview. Editing the list or settings requires another preview. A changed input file is checked again at submission.
-7. Press **Queue batch** to submit accepted links. Jobs are added individually. If the operation stops partway through, rerun with duplicate skipping enabled. Simultaneous imports can see the same initial queue snapshot.
+7. Press **Queue batch** to submit accepted links. The accepted batch must fit in the remaining queue slots. If it does not fit, no jobs are added. Simultaneous imports can see the same initial queue snapshot.
 
 <details>
 <summary>Batch import, free space, history search and live speed in a terminal</summary>

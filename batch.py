@@ -37,10 +37,6 @@ def disk(dest=None):
     return {"destination": str(path), "free_bytes": usage.free, "total_bytes": usage.total}
 
 
-def key(url, options):
-    return (url, json.dumps(options, sort_keys=True, allow_nan=False))
-
-
 def enqueue(entries, options, dry_run=False, duplicates=False, min_free_mib=0):
     options = {"dest": default_dest(), **options} if "dest" not in options else options
     if min_free_mib < 0:
@@ -55,29 +51,31 @@ def enqueue(entries, options, dry_run=False, duplicates=False, min_free_mib=0):
         raise ValueError("Insufficient free space in destination")
     seen = set()
     if not duplicates:
-        seen = {key(job["url"], job["options"]) for job in jobs.dispatch("list")
-                if job["status"] in {"queued", "running", "paused", "completed"}}
+        # All incoming URLs share the same options. Retain only relevant
+        # matches, never all stored options or paths from a legacy queue.
+        incoming = {url for _, url in entries}
+        signature = json.dumps(options, sort_keys=True, allow_nan=False)
+        for job in jobs.iter_jobs():
+            if (job["status"] in {"queued", "running", "paused", "completed"}
+                    and job["url"] in incoming
+                    and json.dumps(job["options"], sort_keys=True, allow_nan=False) == signature):
+                seen.add(job["url"])
     selected, skipped, ids = [], [], []
     for number, url in entries:
-        identity = key(url, options)
-        if not duplicates and identity in seen:
+        if not duplicates and url in seen:
             skipped.append(number)
             continue
-        seen.add(identity)
+        seen.add(url)
         selected.append((number, url))
-    if not dry_run:
-        for number, url in selected:
-            try:
-                ids.append(jobs.dispatch("add", url=url, options=options)["id"])
-            except (OSError, ValueError, sqlite3.Error) as exc:
-                raise ValueError(f"Line {number} failed after {len(ids)} additions: {exc}") from exc
+    if not dry_run and selected:
+        ids = jobs.dispatch("add_batch", urls=[url for _, url in selected], options=options)
     return dict(info, dry_run=dry_run, accepted=len(selected), skipped_lines=skipped, ids=ids)
 
 
 def search(query="", status=None):
     term = query.casefold()
     matches = []
-    for job in jobs.dispatch("list"):
+    for job in jobs.iter_jobs():
         if job["status"] not in jobs.TERMINAL or (status and status != job["status"]):
             continue
         if any(term in str(job.get(k, "")).casefold() for k in ("id", "title", "url", "path")):
@@ -91,11 +89,15 @@ def watch(interval=1, count=0):
     rates = deque(maxlen=40)
     samples = 0
     while True:
-        active = [j for j in jobs.dispatch("list") if j["status"] == "running"]
-        rates.append(sum(max(0, j.get("speed_bps") or 0) for j in active))
+        active = speed = 0
+        for job in jobs.iter_jobs():
+            if job["status"] == "running":
+                active += 1
+                speed += max(0, job.get("speed_bps") or 0)
+        rates.append(speed)
         peak = max(1, max(rates))
         bars = "".join("▁▂▃▄▅▆▇█"[round(7 * (n / peak))] for n in rates)
-        print(f"{len(active)} active  {rates[-1] / 1048576:.2f} MiB/s  {bars}", flush=True)
+        print(f"{active} active  {rates[-1] / 1048576:.2f} MiB/s  {bars}", flush=True)
         samples += 1
         if samples == count:
             return

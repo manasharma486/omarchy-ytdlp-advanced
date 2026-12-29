@@ -20,7 +20,12 @@ class Parser(argparse.ArgumentParser):
 def parse_args():
     parser = Parser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("list", "worker", "stats", "clear", "default-dest"):
+    listing = commands.add_parser("list")
+    listing.add_argument("--offset", type=int, default=0)
+    listing.add_argument("--limit", type=int, default=20)
+    listing.add_argument("--section", choices=("all", "queue", "history"), default="all")
+    listing.add_argument("--search", default="")
+    for name in ("worker", "stats", "clear", "default-dest"):
         commands.add_parser(name)
     for name in ("pause", "resume", "retry", "cancel", "remove", "open", "folder", "move"):
         action = commands.add_parser(name)
@@ -165,9 +170,7 @@ def run(command, **kwargs):
     from jobs import dispatch
 
     if command in ("open", "folder"):
-        job = next((j for j in dispatch("list") if j["id"] == kwargs["job_id"]), None)
-        if job is None:
-            raise ValueError("Unknown job")
+        job = dispatch("get", job_id=kwargs["job_id"])
         target = Path(job.get("path") or "")
         if command == "folder":
             target = target.parent if target.is_absolute() else Path(
@@ -179,7 +182,11 @@ def run(command, **kwargs):
         subprocess.Popen(["xdg-open", str(target)], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return {"path": str(target)}
-    return dispatch(command, **kwargs)
+    result = dispatch(command, **kwargs)
+    if isinstance(result, dict) and "id" in result and len(json.dumps(result)) > 128 * 1024:
+        from jobs import _summary
+        return dict(_summary(result), summary=True)
+    return result
 
 
 if __name__ == "__main__":

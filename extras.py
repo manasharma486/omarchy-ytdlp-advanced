@@ -2,7 +2,7 @@
 """Local scheduling and history tools for the madn.ytdlp queue."""
 import argparse
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime
 import fcntl
 import json
@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -150,6 +151,27 @@ def save_state(data):
     write_file(state() / "automation.json", json.dumps(data, allow_nan=False))
 
 
+def previous_job(rule):
+    import jobs
+    if rule["kind"] == "subscribe" and rule.get("recovering"):
+        # An interrupted submission can have reached the queue without returning
+        # its ID. Look up the private archive across all pages before resubmitting.
+        archive = rule["options"]["archive"]
+        with closing(jobs.iter_jobs()) as rows:
+            for job in rows:
+                if (job["status"] in ("queued", "running", "paused")
+                        and job.get("options", {}).get("archive") == archive):
+                    return job
+    if rule["last_job"]:
+        try:
+            return jobs.dispatch("get", job_id=rule["last_job"])
+        except ValueError as exc:
+            if str(exc) != "No such job":
+                raise
+            # Completed jobs can leave history before the next scheduled check.
+    return {}
+
+
 def process(rule, now, data, force=False):
     enabled = rule["enabled"]
     original_next = rule["next"]
@@ -164,14 +186,8 @@ def process(rule, now, data, force=False):
     retry = False
     try:
         if rule["last_job"] or rule.get("recovering"):
-            jobs = queue("list")
-            if not isinstance(jobs, list):
-                raise ValueError("Invalid queue result")
-            previous = next((j for j in jobs if j["id"] == rule["last_job"]), {})
+            previous = previous_job(rule)
             if subscription and rule.get("recovering"):
-                # A submission may have reached the queue before its response was lost.
-                previous = next((j for j in jobs if j.get("options", {}).get("archive") == opts["archive"]
-                                 and j["status"] in ("queued", "running", "paused")), previous)
                 if previous:
                     rule["last_job"] = previous["id"]
                 rule.pop("recovering", None)
@@ -218,13 +234,13 @@ def process(rule, now, data, force=False):
             rule["next"] = now + 60
         else:
             rule.update(enabled=False, next=None)
-    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+    except (KeyError, TypeError, ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
         ambiguous = uncertain and isinstance(exc, (subprocess.TimeoutExpired, json.JSONDecodeError,
                                                   KeyError, TypeError))
         if ambiguous and not subscription:
             rule.update(enabled=False, error="Unknown submission result. Check queue before resuming.")
         else:
-            if not ambiguous:
+            if uncertain and not ambiguous:
                 rule.pop("recovering", None)
             rule.update(enabled=enabled, error="Queue request failed. Check queue settings and retry.")
         rule["next"] = original_next if force else now + (rule["every"] or 300)
@@ -283,7 +299,7 @@ def stats(jobs):
                     seen.add(filename)
             except OSError:
                 pass
-    return dict(total=len(jobs), counts=counts, by_mode=modes, by_day=days,
+    return dict(total=sum(counts.values()), counts=counts, by_mode=modes, by_day=days,
                 output_bytes=size, active_bytes_per_sec=speed)
 
 
@@ -410,7 +426,9 @@ def parser():
 def execute(args):
     action = args.action
     if action == "stats":
-        return stats(queue("list"))
+        import jobs
+        with closing(jobs.iter_jobs()) as rows:
+            return stats(rows)
     if action == "timer":
         return timer(args.operation)
     if action == "add" and args.preset is None:
@@ -470,7 +488,7 @@ def main(argv=None):
                 if record["error"]:
                     print(record["error"], file=sys.stderr)
         print(json.dumps(result, allow_nan=False))
-    except (ValueError, OSError, KeyError, TypeError, OverflowError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, OverflowError, sqlite3.Error, subprocess.SubprocessError) as exc:
         message = str(exc) if isinstance(exc, ValueError) else "Automation failed. Check settings and user service."
         if (sys.argv[1:] if argv is None else argv)[:1] == ["tick"]:
             print(message, file=sys.stderr)

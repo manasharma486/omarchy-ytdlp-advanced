@@ -1,6 +1,7 @@
 import concurrent.futures
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -70,9 +71,9 @@ class Automation(unittest.TestCase):
         self.assertEqual(opts["playlist_items"], "1:4")
         self.assertEqual(Path(opts["archive"]).parent, extras.state())
         self.now.return_value += 600
-        with patch.object(extras, "queue", return_value=[{"id": "a", "status": "paused"}]):
+        with patch("jobs.dispatch", return_value={"id": "a", "status": "paused"}):
             self.assertEqual(self.cli("tick"), [])
-        with patch.object(extras, "queue", return_value=[{"id": "a", "status": "completed"}]):
+        with patch("jobs.dispatch", return_value={"id": "a", "status": "completed"}):
             self.assertEqual(len(self.cli("tick")), 1)
         self.assertEqual(self.enqueue.call_count, 2)
         self.enqueue.assert_called_with(URL, opts)
@@ -106,10 +107,9 @@ class Automation(unittest.TestCase):
     def test_reconnect_failed_recording_only(self):
         self.cli("record", URL, "--reconnect", "2")
         self.now.return_value += 60
-        with patch.object(extras, "queue", side_effect=[
-            [{"id": "a", "status": "failed"}], {"id": "a"},
-            [{"id": "a", "status": "cancelled"}]
-        ]) as queue:
+        with patch("jobs.dispatch", side_effect=[
+            {"id": "a", "status": "failed"}, {"id": "a", "status": "cancelled"}
+        ]), patch.object(extras, "queue", return_value={"id": "a"}) as queue:
             self.cli("tick")
             queue.assert_called_with("retry", "a")
             self.assertEqual(self.cli("list")[0]["reconnect"], 1)
@@ -126,10 +126,10 @@ class Automation(unittest.TestCase):
         self.assertTrue(failed["enabled"])
         self.assertTrue(failed["error"])
 
-    def test_transient_list_failure_preserves_rule(self):
+    def test_transient_lookup_failure_preserves_rule(self):
         rule = self.cli("subscribe", URL)
         self.now.return_value += rule["every"]
-        with patch.object(extras, "queue", side_effect=subprocess.TimeoutExpired("list", 30)):
+        with patch("jobs.dispatch", side_effect=sqlite3.OperationalError("locked")):
             self.cli("tick")
         changed = self.cli("list")[0]
         self.assertTrue(changed["enabled"])
@@ -143,10 +143,44 @@ class Automation(unittest.TestCase):
         self.assertTrue(rule["enabled"])
         self.now.return_value = rule["next"]
         existing = {"id": "found", "status": "running", "options": rule["options"]}
-        with patch.object(extras, "queue", return_value=[existing]):
+        def rows():
+            for index in range(500):
+                yield {"id": str(index), "status": "completed"}
+            yield existing
+            self.fail("Recovery should stop at the matching active job")
+
+        stream = rows()
+        with patch("jobs.iter_jobs", return_value=stream):
             self.cli("tick")
+        self.assertIsNone(stream.gi_frame)
         self.assertEqual(self.cli("list")[0]["last_job"], "found")
         self.assertEqual(self.enqueue.call_count, 1)
+
+    def test_lookup_missing_after_prune_allows_next_subscription(self):
+        rule = self.cli("subscribe", URL)
+        self.now.return_value = rule["next"]
+        with patch("jobs.dispatch", side_effect=ValueError("No such job")) as get:
+            self.cli("tick")
+        get.assert_called_once_with("get", job_id="a")
+        self.assertEqual(self.enqueue.call_count, 2)
+
+    def test_failed_scan_keeps_recovery_marker(self):
+        self.enqueue.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.cli("subscribe", URL)
+        self.now.return_value = self.cli("list")[0]["next"]
+        with patch("jobs.iter_jobs", side_effect=sqlite3.OperationalError("locked")):
+            self.cli("tick")
+        self.assertTrue(self.cli("list")[0]["recovering"])
+        self.assertEqual(self.enqueue.call_count, 1)
+
+    def test_stats_uses_entire_queue_without_cli(self):
+        rows = (dict(created=1000, status="running", speed_bps=100, options={}) for _ in range(501))
+        with patch("jobs.iter_jobs", return_value=rows), patch.object(extras, "queue") as cli:
+            result = self.cli("stats")
+        cli.assert_not_called()
+        self.assertEqual(result["total"], 501)
+        self.assertEqual(result["active_bytes_per_sec"], 50100)
 
     def test_broken_rules_do_not_stop_later_checks(self):
         with extras.store() as data:
@@ -169,7 +203,7 @@ class Automation(unittest.TestCase):
         rule = self.cli("record", URL, "--duration", "90", "--reconnect", "2")
         first = {"id": "a", "status": "failed", "started": self.now.return_value}
         self.now.return_value += 60
-        with patch.object(extras, "queue", return_value=[first]):
+        with patch("jobs.dispatch", return_value=first):
             self.cli("tick")
             self.assertEqual(self.enqueue.call_args[0][1]["duration"], 30)
             self.now.return_value += 60

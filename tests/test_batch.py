@@ -18,7 +18,10 @@ class BatchTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.options = {"dest": tmp.name}
-        mock = patch("batch.jobs.dispatch")
+        listing = patch("batch.jobs.iter_jobs", return_value=[])
+        self.listing = listing.start()
+        self.addCleanup(listing.stop)
+        mock = patch("batch.jobs.dispatch", return_value=["abc"])
         self.call = mock.start()
         self.addCleanup(mock.stop)
 
@@ -43,20 +46,20 @@ class BatchTests(unittest.TestCase):
         self.call.assert_not_called()
 
     def test_dry_run_and_duplicates(self):
-        self.call.return_value = [dict(url=URL, status="completed", options=self.options)]
+        self.listing.return_value = [dict(url=URL, status="completed", options=self.options)]
         result = batch.enqueue([(1, URL), (2, URL+"b"), (3, URL+"b")], self.options, dry_run=True)
-        self.call.assert_called_once_with("list")
+        self.listing.assert_called_once_with()
+        self.call.assert_not_called()
         self.assertEqual(result["skipped_lines"], [1, 3])
         self.assertEqual(result["accepted"], 1)
-        self.call.return_value = {"id":"abc"}
         self.assertEqual(batch.enqueue([(1, URL)], self.options, duplicates=True)["ids"], ["abc"])
 
     def test_different_options(self):
-        self.call.side_effect = [[dict(url=URL, status="queued", options={})], {"id":"abc"}]
+        self.listing.return_value = [dict(url=URL, status="queued", options={})]
         self.assertEqual(batch.enqueue([(1, URL)], self.options)["ids"], ["abc"])
 
     def test_local_watch_and_search(self):
-        self.call.return_value = [dict(id="a", url=URL, title="Test", status="completed"),
+        self.listing.return_value = [dict(id="a", url=URL, title="Test", status="completed"),
                                   dict(id="b", status="running", speed_bps=1048576)]
         results = batch.search("tEsT")
         self.assertEqual(len(results), 1)
