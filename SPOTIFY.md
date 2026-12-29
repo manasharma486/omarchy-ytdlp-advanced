@@ -99,3 +99,7 @@ Everything is kept under `$XDG_STATE_HOME/madn.ytdlp/transfer/`, or `~/.local/st
 - `matches/ytmusic.sqlite3` holds the search cache and your corrections, by track identity.
 
 A track is stored as `title`, `artists`, `duration_ms` and `spotify_id`. Playlist requests ask Spotify for exactly these fields, and anything else in a response or file is discarded on read. A candidate is stored as `video_id`, `title`, `artists`, `duration_s`, `score` and `url`. No credentials, tokens, account names, albums, artwork or listening data are stored. Search queries sent to YouTube Music contain the first artist and the title. Delete the folder to remove all imported playlists, cached results and corrections.
+
+## Saved session limits
+
+Each session can hold up to 10,000 tracks and 64 MiB of JSON. An oversized update leaves the previous checkpoint intact. The panel lists up to 200 recent sessions and receives track details in batches of at most 100 rows.

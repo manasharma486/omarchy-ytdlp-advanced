@@ -7,6 +7,7 @@ lists. It never retrieves recordings and never hands anything to the download qu
 import csv
 import errno
 import hashlib
+import heapq
 import io
 import json
 import os
@@ -25,6 +26,8 @@ import ytmusic
 
 LIMIT = 2 * 1024 * 1024
 SESSION_LIMIT = 64 * 1024 * 1024
+STATUS_LIMIT = 200
+PANEL_LIMIT = 512 * 1024
 VERSION = 1
 SAVE_EVERY = 20       # results
 SAVE_SECONDS = 3.0
@@ -124,8 +127,13 @@ def read_session(path):
         info = os.fstat(source.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > SESSION_LIMIT:
             raise ValueError("Saved playlist is not readable. Import it again.")
-        data = json.loads(source.read())
-    if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+        raw = source.read(SESSION_LIMIT + 1)
+        if len(raw) > SESSION_LIMIT:
+            raise ValueError("Saved playlist exceeds 64 MiB")
+        data = json.loads(raw)
+        del raw
+    if (not isinstance(data, dict) or not isinstance(data.get("rows"), list)
+            or len(data["rows"]) > spotify.MAX_TRACKS):
         raise ValueError("Saved playlist is not readable. Import it again.")
     rows = []
     for row in data["rows"]:
@@ -149,8 +157,15 @@ def save(session):
     folder = state_dir()
     fd, temp = tempfile.mkstemp(dir=folder, prefix=".session-", suffix=".tmp")  # 0600
     try:
-        with open(fd, "w", encoding="utf-8") as target:
-            json.dump(session, target, ensure_ascii=False, separators=(",", ":"))
+        with open(fd, "wb") as target:
+            remaining = SESSION_LIMIT
+            encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            for part in encoder.iterencode(session):
+                chunk = part.encode("utf-8")
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("Playlist exceeds 64 MiB. Split it into smaller lists.")
+                target.write(chunk)
             target.flush()
             os.fsync(target.fileno())
         os.replace(temp, folder / f"{session['id']}.json")
@@ -239,12 +254,32 @@ def reconcile(session):
 
 # ---- actions -------------------------------------------------------------------------
 
+def recent_sessions(cancelled):
+    # Stream directory entries and retain at most the number the panel can show.
+    with os.scandir(state_dir()) as entries:
+        for entry in entries:
+            if cancelled():
+                raise Cancelled()
+            if not entry.name.endswith(".json") or not SESSION_ID.fullmatch(entry.name[:-5]):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_size <= SESSION_LIMIT:
+                yield info.st_mtime_ns, entry.path
+
+
 def status(request, emit, cancelled):
     sessions = []
-    for path in state_dir().glob("*.json"):
+    for _, path in heapq.nlargest(STATUS_LIMIT, recent_sessions(cancelled)):
+        if cancelled():
+            raise Cancelled()
         try:
-            session = read_session(session_path(path.stem))
+            session = read_session(Path(path))
         except ERRORS:
+            continue
+        if session is None:
             continue
         sessions.append({"id": session["id"], "name": session["name"], "count": len(session["rows"]),
                          "matched": counts(session["rows"])["matched"], "updated": session["updated"]})
@@ -314,9 +349,25 @@ def import_(request, emit, cancelled):
 def show(request, emit, cancelled):
     session = load(request)
     reconcile(session)
-    return {"session": session["id"], "name": session["name"],
-            "rows": [{"index": index, "track": row["track"], "match": row["match"]}
-                     for index, row in enumerate(session["rows"])]}
+    info = {"session": session["id"], "name": session["name"]}
+    rows = ({"index": index, "track": row["track"], "match": row["match"]}
+            for index, row in enumerate(session["rows"]))
+    if request.get("panel") is not True:
+        return {**info, "rows": list(rows)}
+    # Keep each newline-delimited message small even for metadata-heavy rows.
+    batch, size = [], 0
+    for row in rows:
+        if cancelled():
+            raise Cancelled()
+        length = len(json.dumps(row, ensure_ascii=False).encode()) + 2
+        if batch and (size + length > PANEL_LIMIT - 128 or len(batch) >= 100):
+            emit({"event": "rows", "rows": batch})
+            batch, size = [], 0
+        batch.append(row)
+        size += length
+    if batch:
+        emit({"event": "rows", "rows": batch})
+    return {**info, "count": len(session["rows"])}
 
 
 def match(request, emit, cancelled):
@@ -537,7 +588,10 @@ def main():
 
     def emit(event):
         with lock:
-            sys.stdout.write(json.dumps(event, ensure_ascii=False) + "\n")
+            line = json.dumps(event, ensure_ascii=False, allow_nan=False)
+            if isinstance(request, dict) and request.get("panel") is True and len(line.encode()) > PANEL_LIMIT:
+                raise ValueError("Playlist response exceeds the panel limit.")
+            sys.stdout.write(line + "\n")
             sys.stdout.flush()
 
     request = None

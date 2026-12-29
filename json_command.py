@@ -7,11 +7,16 @@ import signal
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 
 
 HELPERS = {"main.py", "preferences.py", "extras.py", "engine.py"}
 MAX_OUTPUT = 4 * 1024 * 1024
+MAX_CLIPBOARD = 32768
+PASTE_TIMEOUT = 3
 DEADLINES = {
+    ("main.py", "folders"): 5,
+    ("main.py", "inspect"): 75,
     ("engine.py", "install"): 360,
     ("engine.py", "check"): 180,
     ("extras.py", "tick"): 180,
@@ -20,40 +25,66 @@ DEADLINES = {
 }
 
 
-def collect(argv, timeout):
+def collect(argv, timeout, *, limit=None, require_success=False):
     """Use one wall-clock deadline, including an exit after closing stdout."""
+    limit = MAX_OUTPUT if limit is None else limit
     deadline = time.monotonic() + timeout
     response = bytearray()
-    with selectors.DefaultSelector() as selector, subprocess.Popen(
-        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    ) as child:
-        try:
+    # Popen.__exit__ waits indefinitely, even after SIGKILL if the child is
+    # stuck in kernel I/O. Reap explicitly with a separate, short grace period.
+    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        with child.stdout, selectors.DefaultSelector() as selector:
             selector.register(child.stdout, selectors.EVENT_READ)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not selector.select(remaining):
                     raise TimeoutError
-                chunk = os.read(child.stdout.fileno(), min(65536, MAX_OUTPUT + 1 - len(response)))
+                chunk = os.read(child.stdout.fileno(), min(65536, limit + 1 - len(response)))
                 if not chunk:
                     break
                 response.extend(chunk)
-                if len(response) > MAX_OUTPUT:
-                    raise ValueError("Helper response exceeded 4 MiB.")
-            # Some helpers intentionally return structured JSON errors on nonzero exit.
-            child.wait(timeout=max(0, deadline - time.monotonic()))
-            return response
-        finally:
-            # On timeout or overflow stop inherited pipe writers too. Background
-            # download workers start their own sessions and remain independent.
-            if child.returncode is None:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                if len(response) > limit:
+                    raise ValueError(f"Helper response exceeded {limit} bytes.")
+        # Some helpers intentionally return structured JSON errors on nonzero exit.
+        code = child.wait(timeout=max(0, deadline - time.monotonic()))
+        if code and require_success:
+            raise ValueError("Clipboard unavailable")
+        return response
+    finally:
+        # Kill inherited pipe writers on overflow or timeout. Download workers
+        # start their own sessions and remain independent.
+        if child.returncode is None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                child.wait(timeout=.5)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def paste():
+    """Never forward raw clipboard data, diagnostics or partial selections to Qt."""
+    try:
+        raw = collect(["wl-paste", "--no-newline", "--type", "text"], PASTE_TIMEOUT,
+                      limit=MAX_CLIPBOARD, require_success=True)
+        link = raw.decode("utf-8").strip()
+        if (not link or len(link) > 8192 or "\\" in link
+                or any(c.isspace() or not c.isprintable() for c in link)):
+            return
+        url = urlsplit(link)
+        if url.scheme in {"http", "https"} and url.hostname and url.username is None and url.port != 0:
+            sys.stdout.buffer.write(link.encode("utf-8"))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
 
 
 def main(script="", *args):
+    if script == "--paste" and not args:
+        return paste()
     try:
         if script not in HELPERS:
             raise ValueError("Unknown JSON helper.")

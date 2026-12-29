@@ -250,8 +250,8 @@ Ui.Panel {
     property string requestedLink
     function probe(url, values) {
       requestedLink = url
-      const script = decodeURIComponent(String(Qt.resolvedUrl("../main.py")).slice(7))
-      command = ["python3", script, "inspect", url, "--options", JSON.stringify(values)]
+      const script = decodeURIComponent(String(Qt.resolvedUrl("../json_command.py")).slice(7))
+      command = ["python3", "-I", "-S", script, "main.py", "inspect", url, "--options", JSON.stringify(values)]
       running = true
     }
     stdout: StdioCollector {
@@ -298,7 +298,8 @@ Ui.Panel {
   }
   Process {
     id: clipboard
-    command: ["wl-paste", "--no-newline", "--type", "text"]
+    command: ["python3", "-I", "-S", decodeURIComponent(String(Qt.resolvedUrl("../json_command.py")).slice(7)),
+              "--paste"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {

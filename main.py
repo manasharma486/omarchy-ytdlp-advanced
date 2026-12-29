@@ -1,6 +1,7 @@
 """JSON command interface for the madn.ytdlp panel and integrations."""
 
 import argparse
+import heapq
 import json
 import os
 from pathlib import Path
@@ -54,6 +55,8 @@ def parse_args():
 
 
 def folders(prefix):
+    if len(os.fsencode(prefix)) >= 4096:
+        return []
     if prefix == "~":
         prefix = "~/"
     path = os.path.expanduser(prefix)
@@ -62,9 +65,11 @@ def folders(prefix):
     parent, name = os.path.split(path)
     try:
         with os.scandir(parent) as entries:
-            return sorted(entry.path + "/" for entry in entries
-                          if entry.name.startswith(name) and entry.is_dir()
-                          and (name.startswith(".") or not entry.name.startswith(".")))[:256]
+            # Keep a fixed-size heap even for directories with millions of entries.
+            return heapq.nsmallest(256, (entry.path + "/" for entry in entries
+                                         if entry.name.startswith(name)
+                                         and (name.startswith(".") or not entry.name.startswith("."))
+                                         and len(os.fsencode(entry.path)) < 4095 and entry.is_dir()))
     except (FileNotFoundError, NotADirectoryError, PermissionError):
         return []
 

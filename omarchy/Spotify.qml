@@ -38,6 +38,7 @@ ColumnLayout {
   // One request runs at a time. `token` names the running one, so output that
   // belongs to an earlier request is dropped.
   property var pending: []
+  property var incoming: []
   property int token: 0
   property string operation: ""
   property bool cancelling: false
@@ -168,8 +169,8 @@ ColumnLayout {
     if (request.action === "import" || request.action === "status") setupError = ""
     queue(request)
   }
-  // Always appends. The queue moves on when the running request has exited.
   function queue(request) {
+    if (pending.length >= 8) { fail(root.catalog.t("spotify.working")); return }
     pending = pending.concat([request])
     pump()
   }
@@ -179,6 +180,8 @@ ColumnLayout {
     pending = pending.slice(1)
     token += 1
     operation = next.action
+    next.panel = true
+    incoming = []
     cancelling = false
     done = 0
     total = 0
@@ -212,7 +215,15 @@ ColumnLayout {
     try { data = JSON.parse(line) }
     catch (e) { return }
     if (!data || typeof data !== "object") return
-    if (data.event === "progress") {
+    if (data.event === "rows") {
+      if (operation !== "show" || !Array.isArray(data.rows) || data.rows.length > 100
+          || incoming.length + data.rows.length > 10000) {
+        cancel()
+        fail("")
+        return
+      }
+      for (const row of data.rows) incoming.push(row)
+    } else if (data.event === "progress") {
       done = Number(data.done) || 0
       total = Number(data.total) || 0
     } else if (data.event === "match") {
@@ -242,7 +253,8 @@ ColumnLayout {
       queue({action: "show", session: String(data.session || "")})
       queue({action: "status"})
     } else if (operation === "show") {
-      load(data)
+      if (data.count !== incoming.length) { fail(""); return }
+      load({session: data.session, name: data.name, rows: incoming})
     } else if (operation === "match") {
       if (filter === "review") rebuild()
       queue({action: "status"})
@@ -263,6 +275,7 @@ ColumnLayout {
       if (cancelling) notice = root.catalog.t("spotify.stopped")
       else fail("")
     }
+    incoming = []
     settling = false
     cancelling = false
     operation = ""

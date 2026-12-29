@@ -422,7 +422,7 @@ Choose **Record live** for a single stream. Leave the time empty to queue it now
 
 ### Timer and rule controls
 
-**Enable timer** installs two systemd user timers. The scheduler checks due rules every minute while the user manager runs and checks overdue work when it starts again. The second timer checks opted-in engine updates shortly after startup and hourly thereafter, with a daily limit per channel. **Check now** runs one pass over due rules. **Remove timer** stops both automatic checks and preserves your rules, archives and queued jobs. Reinstall the timers if the plugin or Python executable moves.
+**Enable timer** installs two systemd user timers. The scheduler checks due rules every minute while the user manager runs and checks overdue work when it starts again. The second timer checks opted-in engine updates shortly after startup and hourly thereafter, with a daily limit per channel. **Check now** runs one pass over due rules. **Remove timer** stops both automatic checks and preserves your rules, archives and queued jobs. Before moving an older installation, remove its timers and reinstall them from the new location. Timer setup and removal check all four unit files first. If setup reports a conflict, inspect the existing file and move it aside only if you recognize it as your own obsolete unit. Linked files and directories are refused.
 
 The list refreshes every 15 seconds while visible. Each row shows the rule type, URL, next local time or status, and any error. **Run now** requests an immediate submission, even for a previously submitted one-time rule. The network and previous-job checks still apply. **Pause** and **Resume** control future checks. **Remove** deletes the rule but preserves its archive. Cancel an existing download in **Queue**. If the scheduler reports an interrupted submission, check the queue before resuming to avoid a duplicate.
 
@@ -486,6 +486,8 @@ The editor flattens line breaks and styling, and skips comments, regions and uns
 Choose **Speech** when a recording has no usable subtitle track. Select a local video or audio file and a compatible whisper.cpp `.bin` model. Leave the language blank for automatic detection, use `auto`, or enter a supported lowercase two- or three-letter code such as `en` or `hi`. Enable **Translate to English** for English subtitles from another language. Translation requires a multilingual model. English-only `.en.bin` models are suitable for English transcription.
 
 Press **Transcribe**. FFmpeg prepares mono 16 kHz audio, then `whisper-cli` runs on your device and writes SRT. Supply your own model file. Installing the executable does not download a model. Review the generated text and timing in **Subtitles**, especially names and numbers. If Studio reports no speech, check the recording and language selection.
+
+**[Speech limits](STUDIO.md#runtime-and-file-limits)** apply in Studio and the CLI. Audio preparation has 30 minutes and 512 MiB of temporary WAV space. Whisper has two hours and 32 MiB of subtitle output. Split longer recordings into shorter clips.
 
 ![Speech](docs/screenshots/speech.png)
 

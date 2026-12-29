@@ -14,7 +14,7 @@ ColumnLayout {
   id: root
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
-  readonly property string runner: decodeURIComponent(String(Qt.resolvedUrl("../main.py")).slice(7))
+  readonly property string runner: decodeURIComponent(String(Qt.resolvedUrl("../json_command.py")).slice(7))
   property string home
   property string placeholder: ""
   property string value: ""
@@ -62,7 +62,7 @@ ColumnLayout {
       return
     }
     root.pending = false
-    completeProcess.command = ["python3", root.runner, "folders", "--", field.text]
+    completeProcess.command = ["python3", "-I", "-S", root.runner, "main.py", "folders", "--", field.text]
     completeProcess.running = true
   }
 
@@ -122,9 +122,9 @@ ColumnLayout {
     id: completeProcess
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.take(text)
+      onStreamFinished: if (completeProcess.command[7] === field.text) root.take(text)
     }
-    onExited: if (root.pending) root.request()
+    onExited: if (root.pending) Qt.callLater(root.request)
   }
 
   TextField {
