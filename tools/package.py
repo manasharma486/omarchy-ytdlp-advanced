@@ -24,7 +24,7 @@ def main():
     if manifests != ["manifest.json"]:
         sys.exit(f"Expected only the Omarchy manifest in the Git tree, found {manifests}")
     required = {"manifest.json", "omarchy/Panel.qml", "omarchy/i18n/en.json", "LICENSE",
-                "main.py", "jobs.py", "extras.py", "engine.py", "download.py", "captions.py", "preview.png", "README.md",
+                "json_command.py", "main.py", "jobs.py", "extras.py", "engine.py", "download.py", "captions.py", "preview.png", "README.md",
                 "browser/extension.json", "browser/host.py", "archive.py", "transfer.py",
                 "spotify.py", "ytmusic.py", "omarchy/Spotify.qml", "omarchy/Archive.qml",
                 "SPOTIFY.md", "ZIP.md"}

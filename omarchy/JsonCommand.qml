@@ -8,19 +8,31 @@ Process {
   property string script: "main.py"
   property var pending: []
   property var request: []
+  property bool active: false
   signal success(var result)
   signal failure(string message)
 
   function run(args) {
-    pending.push(args)
-    if (!running) next()
+    if (pending.length >= 16) {
+      failure("Too many pending requests. Please try again later.")
+      return
+    }
+    let remaining = 32768
+    if (args.length > 32 || args.some(arg => (remaining -= String(arg).length) < 0)) {
+      failure("Request is too large.")
+      return
+    }
+    pending.push(args.slice())
+    if (!active) next()
   }
 
   function next() {
-    if (running || !pending.length) return
+    if (active || running || !pending.length) return
+    active = true
     request = pending.shift()
-    const path = decodeURIComponent(String(Qt.resolvedUrl("../" + script)).replace(/^file:\/\//, ""))
-    command = ["python3", path].concat(request)
+    const path = decodeURIComponent(String(Qt.resolvedUrl("../json_command.py")).replace(/^file:\/\//, ""))
+    // The wrapper enforces deadlines and caps stdout at 4 MiB before Qt buffers it.
+    command = ["python3", "-I", "-S", path, script].concat(request)
     running = true
   }
 
@@ -38,6 +50,11 @@ Process {
       else process.success(data)
     }
   }
-  onExited: Qt.callLater(process.next)
+  // Wait for the old collector and callbacks before dispatching follow-up work.
+  onExited: Qt.callLater(process.advance)
+  function advance() {
+    active = false
+    next()
+  }
   property Translations strings: Translations { directory: Qt.resolvedUrl("i18n") }
 }

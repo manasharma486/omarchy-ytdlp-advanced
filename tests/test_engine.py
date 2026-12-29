@@ -33,6 +33,11 @@ class EngineTest(unittest.TestCase):
         env = patch.dict(os.environ, HOME=tmp.name, XDG_STATE_HOME=tmp.name, PATH=tmp.name)
         env.start()
         self.addCleanup(env.stop)
+        # These synthetic archives exercise state transitions. Real signature
+        # verification and rejection paths are covered by test_engine_trust.py.
+        authentication = patch("engine._authenticate_sums")
+        authentication.start()
+        self.addCleanup(authentication.stop)
         network = patch("engine._fetch")
         self.fetch = network.start()
         self.addCleanup(network.stop)

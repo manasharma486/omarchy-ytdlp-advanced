@@ -1,5 +1,6 @@
 """Manage isolated yt-dlp engines. The default system engine is never modified."""
 import argparse
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -22,6 +23,37 @@ CHANNELS = ("system", *REPOS, "pinned", "custom")
 VERSION = r"\d{4}\.\d{2}\.\d{2}(?:\.\d{1,9})?"
 DIGEST = r"[0-9a-f]{64}"
 MAX_SIZE = 32 * 1024 * 1024
+
+# Pin yt-dlp's release signing certificate from https://github.com/yt-dlp/yt-dlp/blob/master/public.key
+# (OpenPGP public key packets without ASCII armor). Rotate only after reviewing the new identity.
+SIGNER = "AC0CBBE6848D6A873464AF4E57CF65933B5A7581"
+SIGNING_KEY = base64.b64decode(
+    b"mQINBGP78C4BEAD0rF9zjGPAt0thlt5C1ebzccAVX7Nb1v+eqQjk+WEZdTETVCg3"
+    b"WAM5ngArlHdm/fZqzUgO+pAYrB60GKeg7ffUDf+S0XFKEZdeRLYeAaqqKhSibVal"
+    b"DjvOBOztu3W607HLETQAqA7wTPuIt2WqmpL60NIcyr27LxqmgdN3mNvZ2iLO+bP0"
+    b"nKR/C+PgE9H4ytywDa12zMx6PmZCnVOOOu6XZEFmdUxxdQ9fFDqd9LcBKY2LDOcS"
+    b"Yo1saY0YWiZWHtzVoZu1kOzjnS5Fjq/yBHJLImDH7pNxHm7s/PnaurpmQFtDFruk"
+    b"t+2lhDnpKUmGr/I/3IHqH/X+9nPoS4uiqQ5HpblB8BK+4WfpaiEg75LnvuOPfZIP"
+    b"KYyXa/0A7QojMwgOrD88ozT+VCkKkkJ+ijXZ7gHNjmcBaUdKK7fDIEOYI63Lyc6Q"
+    b"WkGQTigFffSUXWHDCO9aXNhP3ejqFWgGMtCUsrbkcJkWuWY7q5ARy/05HbSM3K4D"
+    b"U9eqtnxmiV1WQ8nXuI9JgJQRvh5PTkny5LtxqzcmqvWO9TjHBbrs14BPEO9fcXxK"
+    b"L/CFBbzXDSvvAgArdqqlMoncQ/yicTlfL6qzJ8EKFiqW14QMTdAn6SuuZTodXCTi"
+    b"InwoT7WjjuFPKKdvfH1GP4bnqdzTnzLxCSDIEtfyfPsIX+9GI7Jkk/zZjQARAQAB"
+    b"tDdTaW1vbiBTYXdpY2tpICh5dC1kbHAgc2lnbmluZyBrZXkpIDxjb250YWN0QGdy"
+    b"dWI0ay54eXo+iQJOBBMBCgA4FiEErAy75oSNaoc0ZK9OV89lkztadYEFAmP78C4C"
+    b"GwMFCwkIBwIGFQoJCAsCBBYCAwECHgECF4AACgkQV89lkztadYEVqQ//cW7TxhXg"
+    b"7Xbh2EZQzXml0egn6j8QaV9KzGragMiShrlvTO2zXfLXqyizrFP4AspgjSn/4NrI"
+    b"8mluom+Yi+qr7DXT4BjQqIM9y3AjwZPdywe912Lxcw52NNoPZCm24I9T7ySc8lmR"
+    b"FQvZC0w4H/VTNj/2lgJ1dwMflpwvNRiWa5YzcFGlCUeDIPskLx9++AJE+xwU3LYm"
+    b"jQQsPBqpHHiTBEJzMLl+rfd9Fg4N+QNzpFkTDW3EPerLuvJniSBBwZthqxeAtw4M"
+    b"UiAXh6JvCc2hJkKCoygRfM281MeolvmsGNyQm+axlB0vyldiPP6BnaRgZlx+l6MU"
+    b"cPqgHblb7RW5j9lfr6OYL7SceBIHNv0CFrt1OnkGo/tVMwcs8LH3Ae4a7UJlIceL"
+    b"V54aRxSsZU7w4iX+PB79BWkEsQzwKrUuJVOeL4UDwWajp75OFaUqbS/slDDVXvK5"
+    b"OIeuth3mA/adjdvgjPxhRQjA3l69rRWIJDrqBSHldmRsnX6cvXTDy8wSXZgy51lP"
+    b"m4IVLHnCy9m4SaGGoAsfTZS0cC9FgjUIyTyrq9M67wOMpUxnuB0aRZgJE1DsI23E"
+    b"qdvcSNVlO+39xM/KPWUEh6b83wMn88QeW+DCVGWACQq5N3YdPnAJa50617fGbY6I"
+    b"gXIoRHXkDqe23PZ/jURYCv0sjVtjPoVC+bg="
+)
 
 
 def _root():
@@ -103,13 +135,19 @@ def _executable(path):
 def _verified(entry):
     if not isinstance(entry, dict) or not re.fullmatch(DIGEST, str(entry.get("sha256", ""))):
         raise ValueError("Missing or invalid engine, install it first")
-    path = _root() / entry["sha256"] / "yt-dlp"
+    if entry.get("signer") != SIGNER:
+        raise ValueError("Legacy engine lacks a trusted signature. Reinstall this channel.")
+    return _checked_binary(entry["sha256"])
+
+
+def _checked_binary(digest):
+    path = _root() / digest / "yt-dlp"
     if path.parent.is_symlink() or path.is_symlink():
         raise ValueError("Unexpected engine symlink")
     _executable(path)
     with path.open("rb") as reader:
         payload = reader.read(MAX_SIZE + 1)
-        if len(payload) > MAX_SIZE or hashlib.sha256(payload).hexdigest() != entry["sha256"]:
+        if len(payload) > MAX_SIZE or hashlib.sha256(payload).hexdigest() != digest:
             raise ValueError("Engine integrity check failed, reinstall this channel")
     return path
 
@@ -160,12 +198,46 @@ def _fetch(url, limit):
     return bytes(blob)
 
 
+def _verify_signature(sums, signature):
+    # gpgv trusts every key in its keyring. Give it only our pinned certificate,
+    # in an empty home, with no access to the user's GnuPG settings or keyring.
+    with tempfile.TemporaryDirectory(prefix="yt-dlp-signature-") as directory:
+        home = Path(directory).absolute()
+        keyring, sig, data = home / "release.gpg", home / "sums.sig", home / "sums"
+        keyring.write_bytes(SIGNING_KEY)
+        sig.write_bytes(signature)
+        data.write_bytes(sums)
+        try:
+            result = subprocess.run(
+                ["/usr/bin/gpgv", "--homedir", str(home), "--keyring", str(keyring),
+                 "--status-fd", "1", str(sig), str(data)],
+                env={"HOME": str(home), "GNUPGHOME": str(home), "LC_ALL": "C"},
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=10, check=False)
+        except OSError as exc:
+            raise ValueError("Cannot run /usr/bin/gpgv. Install gnupg to verify yt-dlp releases.") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("yt-dlp signature verification timed out") from exc
+    valid = [line.split() for line in result.stdout.splitlines() if line.startswith(b"[GNUPG:] VALIDSIG ")]
+    # Require one binary-document signature using SHA-256, SHA-384 or SHA-512.
+    if (result.returncode or len(valid) != 1 or len(valid[0]) < 11 or valid[0][2] != SIGNER.encode()
+            or valid[0][9] not in (b"8", b"9", b"10") or valid[0][10] != b"00"):
+        raise ValueError("Untrusted yt-dlp release signature. Check the release or update this plugin.")
+
+
+def _authenticate_sums(url, sums):
+    _verify_signature(sums, _fetch(url + ".sig", 16 * 1024))
+
+
 def _release(source, version=None):
     if source not in REPOS or (version is not None and not re.fullmatch(VERSION, version)):
         raise ValueError("Invalid release channel or version")
     base = f"https://github.com/yt-dlp/{REPOS[source]}/releases/"
     path = "latest/download/" if version is None else f"download/{version}/"
-    sums = _fetch(base + path + "SHA2-256SUMS", 256 * 1024).decode("ascii")
+    url = base + path + "SHA2-256SUMS"
+    raw = _fetch(url, 256 * 1024)
+    _authenticate_sums(url, raw)
+    sums = raw.decode("ascii")
     matches = re.findall(rf"^({DIGEST})[ \t]+\*?yt-dlp\r?$", sums, re.M)
     if len(matches) != 1:
         raise ValueError("Missing or ambiguous upstream SHA256 for yt-dlp")
@@ -213,7 +285,7 @@ def _prune():
                 binary = directory / "yt-dlp"
                 if binary.stat().st_mtime >= time.time() - 7 * 86400:
                     continue
-                _verified({"sha256": directory.name}).unlink()
+                _checked_binary(directory.name).unlink()
                 directory.rmdir()
             except (OSError, ValueError):
                 continue
@@ -241,7 +313,7 @@ def install(channel, *, version=None, source=None, sha256=None, _expected=None):
     actual, actual_source = _metadata(blob)
     if actual_source != source or (version and actual != version):
         raise ValueError("Release does not match selected channel or version")
-    entry = {"sha256": digest, "version": actual, "source": source}
+    entry = {"sha256": digest, "version": actual, "source": source, "signer": SIGNER}
     with _edit() as state:
         if state.get(channel, {}) != expected:
             raise ValueError("Channel changed during update, skipped")
@@ -252,7 +324,8 @@ def install(channel, *, version=None, source=None, sha256=None, _expected=None):
         _write(directory / "yt-dlp", blob, 0o700)
         record = state.setdefault(channel, {})
         if record.get("current") != entry:
-            record["previous"] = record.get("current")
+            previous = record.get("current") or {}
+            record["previous"] = previous if previous.get("signer") == SIGNER else None
             record["current"] = entry
     with contextlib.suppress(OSError, ValueError, RuntimeError):
         _prune()
@@ -322,7 +395,7 @@ def status():
         record = state.get(channel, {})
         current = record.get("current") or {}
         detail = {"version": current.get("version"), "auto": bool(record.get("auto")),
-                  "rollback": bool(record.get("previous"))}
+                  "rollback": (record.get("previous") or {}).get("signer") == SIGNER}
         try:
             path = resolve(channel)
             detail.update(installed=True, path=path)

@@ -66,6 +66,7 @@ Look for the download arrow on the right of the bar. If the plugin is installed 
 | --- | --- |
 | Python 3.11+ with SQLite, yt-dlp | Queue, format inspection and downloads. Core downloads need no extra Python packages. |
 | FFmpeg and FFprobe | Merge, remux, cut, extract audio, process subtitles and run Studio media operations. |
+| GnuPG (gnupg) | Supplies `gpgv` for signed yt-dlp update checks and managed engine installs. The system engine works without it. |
 | wl-clipboard | Paste and optional clipboard monitoring. |
 | Deno or Node.js and compatible yt-dlp EJS components | JavaScript challenges on supported sites. Check Diagnostics if extraction fails. |
 | python-ytmusicapi | Optional metadata search in Spotify Import. The Spotify API also requires separate authorization for URL imports. Local file preview and ZIP creation use Python’s standard library. |
@@ -653,7 +654,7 @@ python3 engine.py install pinned --source stable --version "$RELEASE_TAG"
 python3 engine.py custom "$HOME/.local/bin/yt-dlp"
 ```
 
-Managed builds live in `${XDG_STATE_HOME:-$HOME/.local/state}/madn.ytdlp/engines/`. Installation checks the Unix executable against the selected GitHub release’s SHA-256 checksum and verifies embedded channel and version metadata before switching. The release and checksum share an upstream source. Supply an independently verified digest with `--sha256` and 64 lowercase hexadecimal characters for an extra check. Managed builds are verified again when selected for use. Later installs prune unreferenced verified builds older than seven days. See [Engine details](ENGINE.md).
+Managed builds live in `${XDG_STATE_HOME:-$HOME/.local/state}/madn.ytdlp/engines/`. The updater verifies the checksum list with the bundled yt-dlp signing key before trusting it. It then checks the executable’s SHA-256 digest, channel and version. If an older managed build needs verification, reinstall it from **Advanced** or select **System**. Supply an independently verified digest with `--sha256` and 64 lowercase hexadecimal characters for an extra check. Managed builds are verified again when selected for use. Later installs prune unreferenced verified builds older than seven days. See [Engine details](ENGINE.md).
 
 </details>
 
@@ -805,7 +806,7 @@ Browser submissions use the system engine without a browser login. The extension
 
 ![Chromium reports a missing native host](docs/screenshots/browser-error.png)
 
-If the popup asks you to check the native host, verify the installed plugin path and executable permission on `browser/host.py`. Repeat the install command after moving the plugin. A sandboxed browser or a nonstandard configuration directory may require extra integration. Chromium is the tested browser. To disconnect, remove the extension and the exact `madn.ytdlp.json` manifest printed by the installer. For an isolated test from a source checkout, run `python3 tools/check_browser.py` with Chromium and a compatible ChromeDriver installed.
+If the popup asks you to check the native host, verify the installed plugin path and executable permission on `browser/host.py`. Setup refuses linked paths and never replaces a conflicting manifest. After moving the plugin, inspect the registration path from the original setup. If the file points to your old copy of this plugin, move that file to a backup location and repeat setup. Leave unrelated registrations in place. A sandboxed browser or a nonstandard configuration directory may require extra integration. Chromium is the tested browser. To disconnect, remove the extension and the exact `madn.ytdlp.json` manifest printed by the installer. For an isolated test from a source checkout, run `python3 tools/check_browser.py` with Chromium and a compatible ChromeDriver installed.
 
 ## Languages
 
@@ -846,7 +847,7 @@ The widget follows the Omarchy language setting. Choose English, Hindi, French, 
 | A partial file remains | Check Queue first. Pause preserves resumable files. See [recovery and partial files](WORKER.md) before removing anything. |
 | No subtitle matches | Check the source, language code and manual versus automatic selection. Use local Speech for media without captions. |
 | Jobs never start on schedule | Check the timer, active network name, start time, previous job and available slots. A powered-off machine cannot download. |
-| The browser cannot send a link | Check that the host registration still points to the installed folder and that the host is executable. Repeat the [companion setup](#browser-companion) after moving it. |
+| The browser cannot send a link | Check that the host registration still points to the installed folder and that the host is executable. See [registration conflicts and moved installations](#native-messaging-privacy-and-troubleshooting). |
 
 ## Update or remove
 

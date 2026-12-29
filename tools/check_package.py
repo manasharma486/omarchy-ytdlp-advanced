@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,18 @@ def check(root):
             return json.loads(proc.stdout.splitlines()[-1])
 
         assert invoke("main.py", "list") == []
+        assert invoke("-I", "-S", "json_command.py", "main.py", "list") == []
+        # Test registration in a disposable copy, keeping the release tree pristine.
+        browser = home / "browser"
+        shutil.copytree(root / "browser", browser)
+        setup = [sys.executable, str(browser / "host.py"), "install", "chromium"]
+        run = subprocess.run(setup, env=env, capture_output=True, text=True, check=True, timeout=10)
+        registration = Path(run.stdout.strip())
+        assert registration == home / "config/chromium/NativeMessagingHosts/madn.ytdlp.json"
+        assert json.loads(registration.read_text())["path"] == str(browser / "host.py")
+        registration.write_text("unrelated registration")
+        conflict = subprocess.run(setup, env=env, capture_output=True, timeout=10)
+        assert conflict.returncode and registration.read_text() == "unrelated registration"
         presets = invoke("extras.py", "presets")
         assert {"Songs", "Videos", "Private Songs", "Private Videos"} <= presets.keys()
         assert not presets["Songs"].get("browser")
