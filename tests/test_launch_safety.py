@@ -109,6 +109,10 @@ print('MADN_TITLE:"ready"')
         deadline = time.monotonic() + 4
         while not child.cleaning:
             self.assertFalse(child.tick(False))
+            if child.setup and child.ack_fd is not None:
+                with self.db:
+                    jobs._save(self.db, job)
+                child.acknowledge_setup()
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.02)
         self.wait_for("blocked", deadline)

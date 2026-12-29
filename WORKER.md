@@ -26,7 +26,9 @@ Enable `auto_recover` to give a single video or audio job one extra attempt afte
 
 The worker stops the stalled process group, waits five seconds, then tries alternate settings. During this wait you can pause or cancel. Direct HTTP(S) jobs can switch from native downloading to aria2c if installed. Signed-in jobs and jobs with explicit chunk or throttling settings stay on the native path. Jobs already using aria2c and segmented streams fall back to conservative native settings. The retry uses one concurrent fragment, up to two aria2c connections and up to three internal yt-dlp retries. A second stall ends the job. Explicit access failures are never a reason to retry. Manual Retry resets the recovery allowance.
 
-Each downloader uses a separate hidden temporary folder under the destination to keep sparse aria2c files apart from native partials. Switching can require downloading from the beginning. Interrupted partials may remain in `.madn-<job-id>-aria2` or `.madn-<job-id>-native` after a switch. On successful recovery the worker removes abandoned partials from the previous downloader’s own scratch folder. Check the queue before removing other partial files.
+Each downloader uses a separate hidden temporary folder under the destination to keep sparse aria2c files apart from native partials. Switching can require downloading from the beginning. New recovery folders use `.madn-<job-id>-<downloader>-<random suffix>`. On successful recovery the worker removes abandoned partials from the previous downloader’s own scratch folder. Check the queue before removing other partial files.
+
+Before a recoverable download starts, the launcher waits up to 30 seconds for the worker to commit the folder identity to SQLite. If the worker exits before the commit, a hidden folder containing at most an empty ownership marker may remain. Retry creates a fresh folder and leaves unrecorded folders untouched. After a commit, retry can resume partial downloads in the recorded private folder if its device, inode and marker still match. Older jobs can resume from their previously recorded device and inode pair.
 
 ## Transcript completion and file checks
 

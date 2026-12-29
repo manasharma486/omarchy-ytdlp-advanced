@@ -4,8 +4,9 @@ import json
 import os
 from pathlib import Path
 import re
-import signal
+import select
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -401,21 +402,106 @@ def _scratch_key(info):
     return [info.st_dev, info.st_ino]
 
 
+def _scratch_path(job, group, identity):
+    """Derive names locally. Never treat persisted data as a destination path."""
+    if not re.fullmatch(r"[0-9a-f]{32}", job["id"]) or group not in ("native", "aria2"):
+        raise ValueError("Invalid transfer id")
+    dest = Path(job["options"].get("dest") or Path.home() / "Downloads")
+    name = f".madn-{job['id']}-{group}"
+    if isinstance(identity, dict):
+        for field in ("suffix", "token"):
+            if not isinstance(identity.get(field), str) or not re.fullmatch(r"[0-9a-f]{32}", identity[field]):
+                raise ValueError("Invalid transfer folder identity")
+        name += "-" + identity["suffix"]
+    return dest / name
+
+
+def _owns_scratch(fd, identity):
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        return False
+    if isinstance(identity, list):  # Previously committed device/inode pair.
+        return _scratch_key(info) == identity
+    if not isinstance(identity, dict) or _scratch_key(info) != identity.get("key"):
+        return False
+    # An unrelated directory can reuse a recently freed inode.
+    try:
+        marker = os.stat(".owner-" + identity["token"], dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return (stat.S_ISREG(marker.st_mode) and marker.st_uid == os.geteuid()
+            and marker.st_nlink == 1 and marker.st_size == 0 and not marker.st_mode & 0o077)
+
+
+_DIR_FLAGS = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+
+
+def _check_scratch(path, identity):
+    fd = os.open(path, _DIR_FLAGS)
+    try:
+        if not _owns_scratch(fd, identity):
+            raise ValueError("Invalid transfer folder")
+    finally:
+        os.close(fd)
+
+
+def _prepare_scratch(job, group):
+    identity = job.get("scratch_identity", {}).get(group)
+    if identity is not None:
+        path = _scratch_path(job, group, identity)
+        try:
+            _check_scratch(path, identity)
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            pass  # Removed, replaced or partially cleaned. Leave the old name alone.
+        else:
+            return path, identity
+
+    # An interrupted setup may have created an unrecorded directory. Never
+    # enumerate, adopt or remove it. Allocate a new private name for this try.
+    identity = {"suffix": uuid.uuid4().hex, "token": uuid.uuid4().hex}
+    path = _scratch_path(job, group, identity)
+    path.mkdir(mode=0o700, parents=True, exist_ok=False)
+    fd = os.open(path, _DIR_FLAGS)
+    try:
+        identity["key"] = _scratch_key(os.fstat(fd))
+        marker = os.open(".owner-" + identity["token"], os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                         0o600, dir_fd=fd)
+        os.close(marker)
+        if not _owns_scratch(fd, identity):
+            raise ValueError("Invalid transfer folder")
+    finally:
+        os.close(fd)
+    return path, identity
+
+
+def _remove_empty_scratch(path, fd, identity):
+    if not _owns_scratch(fd, identity) or _scratch_key(path.lstat()) != _scratch_key(os.fstat(fd)):
+        return
+    if isinstance(identity, dict):
+        marker = ".owner-" + identity["token"]
+        with os.scandir(fd) as entries:
+            if any(entry.name != marker for entry in entries):
+                return
+        os.unlink(marker, dir_fd=fd)
+    path.rmdir()
+
+
 def _clear_abandoned(job, group):
     """Only remove temporary data from this job's previously created folder."""
     if (not re.fullmatch(r"[0-9a-f]{32}", job["id"]) or group not in ("aria2", "native")
             or job.get("status") != "completed" or not job.get("path")):
         return
-    dest = Path(job["options"].get("dest") or Path.home() / "Downloads")
-    previous = dest / f".madn-{job['id']}-{group}"
     expected = job.get("scratch_identity", {}).get(group)
+    if not expected:
+        return
     try:
-        rootfd = os.open(previous, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
-    except OSError:
+        previous = _scratch_path(job, group, expected)
+        rootfd = os.open(previous, _DIR_FLAGS)
+    except (OSError, ValueError):
         return
     try:
         root = os.fstat(rootfd)
-        if (expected != _scratch_key(root) or root.st_uid != os.getuid() or root.st_mode & 0o077
+        if (not _owns_scratch(rootfd, expected)
                 or Path(job["path"]).resolve().is_relative_to(previous.resolve())):
             return
         for _, dirs, files, fd in os.fwalk(".", topdown=False, dir_fd=rootfd, follow_symlinks=False):
@@ -430,8 +516,7 @@ def _clear_abandoned(job, group):
                     os.rmdir(name, dir_fd=fd)
                 except OSError:
                     pass
-        if _scratch_key(previous.lstat()) == expected:
-            previous.rmdir()
+        _remove_empty_scratch(previous, rootfd, expected)
     except (OSError, RuntimeError):
         pass
     finally:
@@ -457,22 +542,8 @@ def _launch():
     external = "http,https:aria2c" in args
     if recoverable:
         # Never append a native stream to sparse out-of-order aria2 ranges.
-        dest = Path(options.get("dest") or Path.home() / "Downloads")
-        if not re.fullmatch(r"[0-9a-f]{32}", job["id"]):
-            raise ValueError("Invalid transfer id")
         group = "aria2" if external else "native"
-        scratch = dest / (".madn-" + job["id"] + "-" + group)
-        owned = job.setdefault("scratch_identity", {})
-        try:
-            scratch.mkdir(mode=0o700, parents=True)
-        except FileExistsError:
-            pass
-        else:
-            owned[group] = _scratch_key(scratch.lstat())
-        info = scratch.lstat()
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
-                or _scratch_key(info) != owned.get(group)):
-            raise ValueError("Invalid transfer folder")
+        scratch, identity = _prepare_scratch(job, group)
         args[-2:-2] = ["--paths", "temp:" + str(scratch)]
     mode = options.get("mode", "video")
     args[-2:-2] = REPORT
@@ -486,20 +557,28 @@ def _launch():
     # subsequent line from the downloader can change scratch ownership.
     state = {"external": external, "sleep": sleep_max,
              "aria2": bool(recoverable and shutil.which("aria2c")),
-             "identity": owned[group] if recoverable else None}
+             "identity": identity if recoverable else None}
     print("MADN_SETUP:" + json.dumps(state), flush=True)
+    if recoverable:
+        # The worker owns the only writer. A crash, cancelled launch or failed
+        # commit cannot authorize a downloader to use an unrecorded directory.
+        with os.fdopen(job["ack_fd"], "rb", buffering=0) as ack:
+            if not select.select([ack], [], [], 30)[0] or ack.read(1) != b"1":
+                raise ValueError("Transfer setup was not committed. Retry to continue.")
     exe = resolve(options.get("engine", "system"))
+    if recoverable:
+        _check_scratch(scratch, identity)
     os.execv(exe, [exe, *args])
 
 
-def _helper(action, request, output):
+def _helper(action, request, output, *, pass_fds=()):
     # Seekable anonymous input avoids filling a pipe or exposing credentials
     # through command-line arguments. Use the installed Python interpreter.
     with os.fdopen(os.memfd_create("madn-job"), "w+b") as payload:
         payload.write(json.dumps(request).encode("ascii"))
         payload.seek(0)
         return subprocess.Popen([sys.executable, "-I", "-S", __file__, action],
-                                stdin=payload, stdout=output, stderr=subprocess.STDOUT,
+                                stdin=payload, stdout=output, stderr=subprocess.STDOUT, pass_fds=pass_fds,
                                 start_new_session=True)
 
 
@@ -510,11 +589,14 @@ def _cleanup():
     group = job["group"]
     if not re.fullmatch(r"[0-9a-f]{32}", job["id"]) or group not in ("native", "aria2"):
         return
-    dest = Path(job["options"]["dest"] or Path.home() / "Downloads")
-    scratch = dest / f".madn-{job['id']}-{group}"
+    identity = job["scratch_identity"][group]
+    scratch = _scratch_path(job, group, identity)
     try:
-        if _scratch_key(scratch.lstat()) == job["scratch_identity"].get(group):
-            scratch.rmdir()
+        fd = os.open(scratch, _DIR_FLAGS)
+        try:
+            _remove_empty_scratch(scratch, fd, identity)
+        finally:
+            os.close(fd)
     except OSError:
         pass
     if job["recovery"]:
@@ -552,7 +634,21 @@ class Download:
         self.job = job
         job.update(status="running", phase="starting", started=time.time(), title="", paths=[], path="")
         request = {key: job[key] for key in ("id", "url", "options", "scratch_identity", "recovery") if key in job}
-        self.proc = _helper("--launch", dict(request, recoverable=self.recoverable), subprocess.PIPE)
+        request["recoverable"] = bool(self.recoverable)
+        self.ack_fd = None
+        if self.recoverable:
+            reader, writer = os.pipe()
+            try:
+                request["ack_fd"] = reader
+                self.proc = _helper("--launch", request, subprocess.PIPE, pass_fds=(reader,))
+                self.ack_fd = writer
+            except BaseException:
+                os.close(writer)
+                raise
+            finally:
+                os.close(reader)
+        else:
+            self.proc = _helper("--launch", request, subprocess.PIPE)
         job.update(boot=BOOT, pid=self.proc.pid, start_ticks=_identity(self.proc.pid))
         os.set_blocking(self.proc.stdout.fileno(), False)
         if options.get("inhibit_sleep"):
@@ -561,7 +657,20 @@ class Download:
             except OSError:
                 job["message"] = "Sleep inhibition unavailable"
 
+    def acknowledge_setup(self):
+        if self.ack_fd is not None:
+            try:
+                os.write(self.ack_fd, b"1")
+            except BrokenPipeError:
+                pass  # The launcher has already exited. tick() handles its status.
+            finally:
+                os.close(self.ack_fd)
+                self.ack_fd = None
+
     def release(self):
+        if self.ack_fd is not None:
+            os.close(self.ack_fd)
+            self.ack_fd = None
         if self.inhibitor:
             self.inhibitor.stdin.close()
             try:
@@ -923,6 +1032,7 @@ def _worker(db, lock):
                             finished[key] = job
 
                 committed = []
+                acknowledge = []
                 flush = time.monotonic() - last_flush >= .5
                 with db:
                     db.execute("BEGIN IMMEDIATE")
@@ -939,8 +1049,14 @@ def _worker(db, lock):
                                 _save(db, finished[key])
                                 committed.append(finished[key])
                             elif key in active:
-                                if key in transitioned or (flush and active[key].job != _get(db, key)):
-                                    _save(db, active[key].job)
+                                child = active[key]
+                                if child.ack_fd is not None and child.setup and child.stopping is None:
+                                    # Keep waiting across SQLite rollback, even if this
+                                    # tick did not receive a new setup record.
+                                    _save(db, child.job)
+                                    acknowledge.append(child)
+                                elif key in transitioned or (flush and child.job != _get(db, key)):
+                                    _save(db, child.job)
                             else:
                                 job = _get(db, key)
                                 failed = True
@@ -969,6 +1085,8 @@ def _worker(db, lock):
                         _save(db, job)
                     if finished or failed:
                         _prune(db)
+                for child in acknowledge:
+                    child.acknowledge_setup()
                 active.update(started)
                 finished.clear()
                 for result in committed:
