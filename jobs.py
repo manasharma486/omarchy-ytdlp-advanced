@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from contextlib import closing
@@ -96,12 +97,17 @@ def _has_work(db):
     return db.execute(f"SELECT 1 FROM jobs WHERE {_STATE} IN ('queued','running') LIMIT 1").fetchone() is not None
 
 
-def _prune(db, retain=200):
-    return db.execute(f"""
-        DELETE FROM jobs WHERE id IN (
-            SELECT id FROM jobs WHERE {_STATE} IN {_HISTORY}
-            ORDER BY {_FINISHED} DESC, pos LIMIT -1 OFFSET ?
-        )""", (retain,)).rowcount
+def _prune(db, retain=200, discard=None):
+    surplus = f"""SELECT id FROM jobs WHERE {_STATE} IN {_HISTORY}
+                  ORDER BY {_FINISHED} DESC, pos LIMIT -1 OFFSET ?"""
+    if discard is not None:
+        # A deleted row can never be retried. Hand over only its recorded private folders.
+        for key, in db.execute(f"SELECT id FROM jobs WHERE id IN ({surplus}) AND "
+                               "CASE WHEN json_valid(data) THEN json_type(data,'$.scratch_identity') END='object'", (retain,)).fetchall():
+            record = _abandoned(_get(db, key))
+            if record:
+                discard.append(record)
+    return db.execute(f"DELETE FROM jobs WHERE id IN ({surplus})", (retain,)).rowcount
 
 
 def _status(job, status):
@@ -152,6 +158,34 @@ def _summary(job):
     return result
 
 
+def _measure(items, files, patience=.25):
+    """Add the size on disk to finished rows whose files are all still there.
+
+    The stored byte count is that of the last stream alone. A mount that does
+    not answer must never hold up the listing, so the rows go without a size.
+    """
+    if not files:
+        return
+    sizes = {}
+
+    def work():
+        for key, names in files.items():
+            try:
+                infos = [os.stat(name) for name in dict.fromkeys(names)]
+            except (OSError, ValueError):
+                continue
+            if all(stat.S_ISREG(info.st_mode) for info in infos):
+                sizes[key] = sum(info.st_size for info in infos)
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(patience)
+    known = dict(sizes)
+    for row in items:
+        if known.get(row["id"]):
+            row["bytes"] = known[row["id"]]
+
+
 def _counts(db):
     return dict(db.execute(f"SELECT {_STATE},count(*) FROM jobs INDEXED BY queue_summary GROUP BY 1"))
 
@@ -188,6 +222,7 @@ def _page(db, offset, limit, section, search):
         offset = min(offset, max(0, (total - 1) // limit * limit))
     keys = db.execute(f"SELECT id,pos {source} ORDER BY {order} LIMIT ? OFFSET ?", (limit, offset))
     items = []
+    files = {}
     rank = 0
     for key, pos in keys:
         if not items and section == "queue" and offset:
@@ -205,8 +240,13 @@ def _page(db, offset, limit, section, search):
             row["queueIndex"] = rank
             rank += 1
         items.append(row)
+        if section == "history" and job["status"] == "completed":
+            names = job.get("paths") or [job.get("path")]
+            if isinstance(names, list) and len(names) <= 256 and all(isinstance(n, str) and n for n in names):
+                files[job["id"]] = names
     if section == "all":
         return items
+    _measure(items, files)
     speed, progress = db.execute(f"""
         SELECT sum(json_extract(data,'$.speed_bps')),
                max(CASE WHEN json_extract(data,'$.phase')='downloading' THEN json_extract(data,'$.progress') END)
@@ -305,7 +345,7 @@ def _command(db, command, url=None, options=None, job_id=None, direction=None, u
             ids.append(job["id"])
         return ids
     if command == "clear":
-        return {"removed": _prune(db, 0)}
+        return {"removed": _prune(db, 0, discard)}
     if command == "clear-queue":
         return {"removed": _clear_queue(db, discard)}
     if command == "list":
@@ -329,15 +369,23 @@ def _command(db, command, url=None, options=None, job_id=None, direction=None, u
         # Another command may have replaced the request during validation.
         if (job.get("url"), job.get("options")) != patched[:2]:
             raise ValueError("Job changed during retry. Try again.")
-        job["options"] = patched[2]
-    if command in ("remove", "take"):
-        if command == "take":
-            # Refuse before deleting. The caller must receive the whole request.
-            if len(json.dumps(dict(job, paths=[]))) > MAX_TAKEN:
-                raise ValueError("Job is too large to edit")
+        if _scratch_root(patched[2]) != _scratch_root(job.get("options")):
+            # Recorded folders are found through the destination. Under another
+            # one they could never be resumed or removed, so give them up now.
             record = _abandoned(job)
             if record and discard is not None:
+                for key in ("boot", "pid", "start_ticks"):
+                    record.pop(key, None)
                 discard.append(record)
+            job.pop("scratch_identity", None)
+        job["options"] = patched[2]
+    if command in ("remove", "take"):
+        # Refuse before deleting. The caller must receive the whole request.
+        if command == "take" and len(json.dumps(dict(job, paths=[]))) > MAX_TAKEN:
+            raise ValueError("Job is too large to edit")
+        record = _abandoned(job)
+        if record and discard is not None:
+            discard.append(record)
         db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
     elif command == "move":
         queue = db.execute(f"SELECT pos,id FROM jobs WHERE {_STATE}='queued' ORDER BY pos").fetchall()
@@ -367,7 +415,7 @@ def _command(db, command, url=None, options=None, job_id=None, direction=None, u
             _status(job, {"pause": "paused", "cancel": "cancelled", "resume": "queued"}[command])
         _save(db, job)
         if command == "cancel":
-            _prune(db)
+            _prune(db, discard=discard)
     return job
 
 
@@ -469,11 +517,16 @@ def _scratch_key(info):
     return [info.st_dev, info.st_ino]
 
 
+def _scratch_root(options):
+    dest = options.get("dest") if isinstance(options, dict) else None
+    return Path(dest if isinstance(dest, str) and dest else Path.home() / "Downloads")
+
+
 def _scratch_path(job, group, identity):
     """Derive names locally. Never treat persisted data as a destination path."""
     if not re.fullmatch(r"[0-9a-f]{32}", job["id"]) or group not in ("native", "aria2"):
         raise ValueError("Invalid transfer id")
-    dest = Path(job["options"].get("dest") or Path.home() / "Downloads")
+    dest = _scratch_root(job["options"])
     name = f".madn-{job['id']}-{group}"
     if isinstance(identity, dict):
         for field in ("suffix", "token"):
@@ -512,7 +565,7 @@ def _check_scratch(path, identity):
         os.close(fd)
 
 
-def _prepare_scratch(job, group):
+def _prepare_scratch(job, group, made=None):
     identity = job.get("scratch_identity", {}).get(group)
     if identity is not None:
         path = _scratch_path(job, group, identity)
@@ -527,18 +580,44 @@ def _prepare_scratch(job, group):
     # enumerate, adopt or remove it. Allocate a new private name for this try.
     identity = {"suffix": uuid.uuid4().hex, "token": uuid.uuid4().hex}
     path = _scratch_path(job, group, identity)
+    if made is not None:
+        made.append((path, identity))  # Before it exists, so a stop cannot lose the name.
     path.mkdir(mode=0o700, parents=True, exist_ok=False)
-    fd = os.open(path, _DIR_FLAGS)
     try:
-        identity["key"] = _scratch_key(os.fstat(fd))
-        marker = os.open(".owner-" + identity["token"], os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                         0o600, dir_fd=fd)
-        os.close(marker)
-        if not _owns_scratch(fd, identity):
-            raise ValueError("Invalid transfer folder")
+        fd = os.open(path, _DIR_FLAGS)
+        try:
+            identity["key"] = _scratch_key(os.fstat(fd))
+            marker = os.open(".owner-" + identity["token"], os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                             0o600, dir_fd=fd)
+            os.close(marker)
+            if not _owns_scratch(fd, identity):
+                raise ValueError("Invalid transfer folder")
+        finally:
+            os.close(fd)
+    except BaseException:
+        # Nobody has recorded this name yet. Take back what this call just made.
+        _drop_unused_scratch(path, identity)
+        raise
+    return path, identity
+
+
+def _drop_unused_scratch(path, identity):
+    """Remove a folder this process created and no downloader has used: the marker, then the empty folder."""
+    try:
+        fd = os.open(path, _DIR_FLAGS)
+    except OSError:
+        return
+    try:
+        if _scratch_key(os.fstat(fd)) == identity.get("key", _scratch_key(path.lstat())):
+            try:
+                os.unlink(".owner-" + identity["token"], dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            path.rmdir()  # Refuses a folder that holds anything else.
+    except OSError:
+        pass
     finally:
         os.close(fd)
-    return path, identity
 
 
 def _remove_empty_scratch(path, fd, identity):
@@ -612,34 +691,52 @@ def _launch():
     args = build_args(job["url"], options)
     sleep_max = int(args[args.index("--max-sleep-interval") + 1]) if "--max-sleep-interval" in args else 0
     external = "http,https:aria2c" in args
-    if recoverable:
-        # Never append a native stream to sparse out-of-order aria2 ranges.
-        group = "aria2" if external else "native"
-        scratch, identity = _prepare_scratch(job, group)
-        args[-2:-2] = ["--paths", "temp:" + str(scratch)]
-    mode = options.get("mode", "video")
-    args[-2:-2] = REPORT
-    if mode in ("subtitles", "transcript"):
-        args[-2:-2] = ["--print", "after_video:MADN_SUBS:%(requested_subtitles.:.filepath)j"]
-    if mode == "thumbnail":
-        args[-2:-2] = ["--print", "before_dl:MADN_THUMB:%(thumbnails.:.filepath)j"]
-    if mode == "metadata":
-        args[-2:-2] = ["--print", "before_dl:MADN_PATH:%(infojson_filename)j"]
-    # The first record is always written by this launcher before exec. No
-    # subsequent line from the downloader can change scratch ownership.
-    state = {"external": external, "sleep": sleep_max,
-             "aria2": bool(recoverable and shutil.which("aria2c")),
-             "identity": identity if recoverable else None}
-    print("MADN_SETUP:" + json.dumps(state), flush=True)
-    if recoverable:
-        # The worker owns the only writer. A crash, cancelled launch or failed
-        # commit cannot authorize a downloader to use an unrecorded directory.
-        with os.fdopen(job["ack_fd"], "rb", buffering=0) as ack:
-            if not select.select([ack], [], [], 30)[0] or ack.read(1) != b"1":
-                raise ValueError("Transfer setup was not committed. Retry to continue.")
-    exe = resolve(options.get("engine", "system"))
-    if recoverable:
-        _check_scratch(scratch, identity)
+    scratch = identity = None
+    made = []
+    try:
+        if job.get("scratch", recoverable):
+            # Never append a native stream to sparse out-of-order aria2 ranges.
+            group = "aria2" if external else "native"
+            # A stop during setup takes back a folder that no record names yet.
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+            try:
+                scratch, identity = _prepare_scratch(job, group, made)
+                args[-2:-2] = ["--paths", "temp:" + str(scratch)]
+            except (OSError, ValueError):
+                # Some filesystems cannot keep a folder private. Only recovery needs
+                # one. An ordinary download then writes beside its target as before.
+                if recoverable:
+                    raise
+                scratch = identity = None
+        mode = options.get("mode", "video")
+        args[-2:-2] = REPORT
+        if mode in ("subtitles", "transcript"):
+            args[-2:-2] = ["--print", "after_video:MADN_SUBS:%(requested_subtitles.:.filepath)j"]
+        if mode == "thumbnail":
+            args[-2:-2] = ["--print", "before_dl:MADN_THUMB:%(thumbnails.:.filepath)j"]
+        if mode == "metadata":
+            args[-2:-2] = ["--print", "before_dl:MADN_PATH:%(infojson_filename)j"]
+        # The first record is always written by this launcher before exec. No
+        # subsequent line from the downloader can change scratch ownership.
+        state = {"external": external, "sleep": sleep_max,
+                 "aria2": bool(recoverable and shutil.which("aria2c")),
+                 "identity": identity}
+        print("MADN_SETUP:" + json.dumps(state), flush=True)
+        if "ack_fd" in job:
+            # The worker owns the only writer. A crash, cancelled launch or failed
+            # commit cannot authorize a downloader to use an unrecorded directory.
+            with os.fdopen(job["ack_fd"], "rb", buffering=0) as ack:
+                if not select.select([ack], [], [], 30)[0] or ack.read(1) != b"1":
+                    raise ValueError("Transfer setup was not committed. Retry to continue.")
+        exe = resolve(options.get("engine", "system"))
+        if scratch:
+            _check_scratch(scratch, identity)
+    except BaseException:
+        # Nothing has been downloaded. An empty folder made by this launch is of
+        # no use to a retry, whether or not the worker recorded its name.
+        for path, created in made:
+            _drop_unused_scratch(path, created)
+        raise
     os.execv(exe, [exe, *args])
 
 
@@ -666,13 +763,22 @@ def _cleanup():
     try:
         fd = os.open(scratch, _DIR_FLAGS)
         try:
+            if _owns_scratch(fd, identity):
+                # An organized or playlist output leaves its empty subfolders behind.
+                for _, dirs, _, sub in os.fwalk(".", topdown=False, dir_fd=fd, follow_symlinks=False):
+                    for name in dirs:
+                        try:
+                            os.rmdir(name, dir_fd=sub)
+                        except OSError:
+                            pass
             _remove_empty_scratch(scratch, fd, identity)
         finally:
             os.close(fd)
     except OSError:
         pass
-    if job["recovery"]:
-        _clear_abandoned(job, "native" if group == "aria2" else "aria2")
+    # The other downloader's folder holds only what an earlier attempt gave up:
+    # after a recovery switch, or a retry whose new options changed the downloader.
+    _clear_abandoned(job, "native" if group == "aria2" else "aria2")
 
 
 def _alive(job):
@@ -704,10 +810,12 @@ def _discard():
 class Download:
     def __init__(self, job):
         options = job["options"]
-        self.recoverable = (options.get("auto_recover") and
-                            options.get("mode", "video") in ("audio", "video", "video-only")
-                            and not any(options.get(k) for k in ("live", "live_from_start", "playlist",
-                                                                 "duration", "section", "wait_for_video")))
+        # Partial media stays in a private folder of this job, so leaving the
+        # queue can remove it. A live recording keeps its partial file in view.
+        self.scratch = (options.get("mode", "video") in ("audio", "video", "video-only")
+                        and not any(options.get(k) for k in ("live", "live_from_start", "wait_for_video")))
+        self.recoverable = bool(self.scratch and options.get("auto_recover") and
+                                not any(options.get(k) for k in ("playlist", "duration", "section")))
         self.setup = False
         self.external = self.aria2 = False
         self.sleep_max = min(86400, _number(options.get("sleep_max") or options.get("sleep")))
@@ -732,9 +840,9 @@ class Download:
         self.job = job
         job.update(status="running", phase="starting", started=time.time(), title="", paths=[], path="")
         request = {key: job[key] for key in ("id", "url", "options", "scratch_identity", "recovery") if key in job}
-        request["recoverable"] = bool(self.recoverable)
+        request.update(recoverable=self.recoverable, scratch=self.scratch)
         self.ack_fd = None
-        if self.recoverable:
+        if self.scratch:
             reader, writer = os.pipe()
             try:
                 request["ack_fd"] = reader
@@ -789,6 +897,20 @@ class Download:
         job.update(phase="processing", speed="", speed_bps=0, eta="",
                    pid=self.proc.pid, start_ticks=_identity(self.proc.pid))
 
+    def tidy(self):
+        """After a stop that left the row out of the queue: drop this attempt's folder if it holds nothing."""
+        job = self.job
+        group = "aria2" if self.external else "native"
+        if not self.setup or not job.get("scratch_identity", {}).get(group):
+            return
+        request = dict(id=job["id"], path="", status="stopped", group=group,
+                       options={"dest": job["options"].get("dest")},
+                       scratch_identity=job["scratch_identity"])
+        try:
+            _helper("--cleanup", request, subprocess.DEVNULL)
+        except OSError:
+            pass
+
     def watchdog(self):
         job = self.job
         phase = job["phase"]
@@ -839,9 +961,11 @@ class Download:
             self.aria2 = info["aria2"]
             self.external = info["external"]
             self.sleep_max = info["sleep"]
-            if self.recoverable:
+            if self.scratch and info["identity"]:
                 group = "aria2" if self.external else "native"
                 job.setdefault("scratch_identity", {})[group] = info["identity"]
+            else:
+                self.scratch = False  # No private folder could be made here.
             self.last_change = time.monotonic()
             return
         if key == "ERROR" or line.startswith("yt-dlp: error:"):
@@ -1027,7 +1151,7 @@ class Download:
         elif self.mode in ("transcript", "subtitles", "thumbnail", "metadata"):
             self._start_completion()
             return False
-        if self.recoverable and self.setup:
+        if self.scratch and self.setup:
             try:
                 self._start_cleanup()
                 return False
@@ -1128,9 +1252,15 @@ def _worker(db, lock):
                         job.pop("start_ticks", None)
                         if not cancelled:
                             finished[key] = job
+                        state = job["status"]
+                        if cancelled:
+                            state, = db.execute(f"SELECT {_STATE} FROM jobs WHERE id=?", (key,)).fetchone() or ("",)
+                        if state in ("failed", "cancelled", ""):
+                            child.tidy()
 
                 committed = []
                 acknowledge = []
+                pruned = []
                 flush = time.monotonic() - last_flush >= .5
                 with db:
                     db.execute("BEGIN IMMEDIATE")
@@ -1182,7 +1312,13 @@ def _worker(db, lock):
                             failed = True
                         _save(db, job)
                     if finished or failed:
-                        _prune(db)
+                        _prune(db, discard=pruned)
+                if pruned:
+                    # Only after the deletion committed, as in dispatch.
+                    try:
+                        _helper("--discard", pruned, subprocess.DEVNULL)
+                    except OSError:
+                        pass
                 for child in acknowledge:
                     child.acknowledge_setup()
                 active.update(started)
@@ -1224,7 +1360,7 @@ def dispatch(command, **kwargs):
         if command == "worker":
             return _worker(db, lock)
         discard = []
-        if command in ("clear-queue", "take"):
+        if command in ("clear-queue", "take", "remove", "clear", "cancel", "retry"):
             kwargs["discard"] = discard
         with db:
             # Producers begin their own transaction after validating the

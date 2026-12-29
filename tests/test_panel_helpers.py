@@ -66,7 +66,8 @@ class PanelHelpers(unittest.TestCase):
         self.assertIn('"--paste"', panel)
         # What the helper returns is still checked link by link and capped before it is used.
         self.assertIn("link.length <= 8192", panel)
-        self.assertIn(".slice(0, 200)", panel)
+        self.assertIn(".slice(0, 501)", panel)
+        self.assertEqual(json_command.MAX_LINKS, 501)
         self.assertIn('"main.py", "inspect"', panel)
         self.assertIn('Qt.resolvedUrl("../json_command.py")', folders)
         self.assertIn('"main.py", "folders"', folders)

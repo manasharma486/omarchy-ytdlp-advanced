@@ -15,8 +15,8 @@ ColumnLayout {
   required property var catalog
   required property var options
   required property var presets
-  // The chosen preset ("" = Defaults). Saving under a new name reports it
-  // through presetNameEdited() first, so the dropdown follows.
+  // The chosen preset ("" = Defaults). The panel sets it to a new name once
+  // that preset has been saved.
   required property string presetName
   required property int changedCount
   // False while the link's site settings are still being looked up or a
@@ -34,7 +34,6 @@ ColumnLayout {
 
   signal closed()
   signal changed(string key, var value)
-  signal presetNameEdited(string text)
   signal presetChosen(string name)
   signal saveRequested(string name)
   signal forgetRequested(string name)
@@ -50,7 +49,6 @@ ColumnLayout {
     const name = nameField.text.trim()
     if (!name || !ready) return
     naming = false
-    if (name !== presetName) presetNameEdited(name)
     saveRequested(name)
   }
   // Esc for the panel: closes the name row, then clears the search. False

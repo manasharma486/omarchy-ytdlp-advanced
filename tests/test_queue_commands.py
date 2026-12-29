@@ -185,6 +185,117 @@ class QueueCommands(unittest.TestCase):
         self.assertTrue((outside / "clip.part").exists())
         self.assertIsNone(jobs._abandoned({"id": job_id, "options": {}}))
 
+    def test_history_removal_discards_recorded_partial_files(self):
+        removed, wiped, kept = [self.add(name) for name in "abc"]
+        gone = [self.scratch(removed), self.scratch(wiped, "aria2", (".mp4.aria2", ".part"))]
+        for job_id in (removed, wiped):
+            self.edit(job_id, status="failed", finished=time.time(), error="offline")
+        untouched = self.scratch(kept)
+        jobs.dispatch("remove", job_id=removed)
+        self.wait_gone(gone[0])
+        self.assertTrue(gone[1].exists())
+        self.assertEqual(jobs.dispatch("clear"), {"removed": 1})
+        self.wait_gone(gone[1])
+        # The queued job is no history row. Its folder is still needed.
+        self.assertTrue((untouched / "clip.part").exists())
+        self.assertEqual(list(self.stored()), [kept])
+
+    def test_finished_rows_report_their_size_on_disk(self):
+        whole, merged, lost, failed, waiting = [self.add(name) for name in "abcde"]
+        video, audio = Path(self.dest) / "clip.mp4", Path(self.dest) / "clip.m4a"
+        video.write_bytes(b"x" * 3000)
+        audio.write_bytes(b"x" * 500)
+        done = dict(status="completed", finished=time.time(), bytes=7)
+        self.edit(whole, path=str(video), paths=[str(video)], **done)
+        self.edit(merged, path=str(audio), paths=[str(video), str(audio), str(video)], **done)
+        self.edit(lost, path=str(video) + ".gone", paths=[str(video), str(video) + ".gone"], **done)
+        self.edit(failed, status="failed", finished=time.time(), path=str(video), bytes=7)
+        rows = {row["id"]: row for row in jobs.dispatch("list", section="history")["items"]}
+        # The stored count is the last stream's alone, so it is never shown as the size.
+        self.assertEqual(rows[whole]["bytes"], 3000)
+        self.assertEqual(rows[merged]["bytes"], 3500)
+        for job_id in (lost, failed):
+            self.assertNotIn("bytes", rows[job_id])
+        self.assertNotIn("bytes", jobs.dispatch("list", section="queue")["items"][0])
+        # A folder that does not answer leaves the rows without a size instead of holding the list up.
+        started = time.monotonic()
+        def stuck(*_):
+            time.sleep(2)
+            raise OSError("no answer")
+        with patch.object(jobs.os, "stat", side_effect=stuck):
+            page = jobs.dispatch("list", section="history")
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertFalse(any("bytes" in row for row in page["items"]))
+
+    def test_history_cap_discards_recorded_partial_files(self):
+        old, new = self.add("old"), self.add("new")
+        folder = self.scratch(old)
+        self.edit(old, status="failed", finished=1.0, error="offline")
+        with closing(jobs._connect(self.root)) as db, db:
+            db.execute("INSERT INTO jobs VALUES ('damaged', 99, 'not json')")
+            records = []
+            self.assertEqual(jobs._prune(db, 0, records), 1)
+        self.assertEqual([record["id"] for record in records], [old])
+        self.assertEqual(set(records[0]), {"id", "path", "options", "scratch_identity"})
+        self.assertTrue((folder / "clip.part").exists())  # The caller discards after its commit.
+        self.assertEqual(list(self.stored()), [new])
+
+    def test_retry_to_another_destination_gives_up_the_old_folders(self):
+        moved, stays = [self.add(name, auto_recover=True) for name in "ab"]
+        old = [self.scratch(moved, "aria2", (".mp4.aria2", ".part")), self.scratch(moved)]
+        resumable = self.scratch(stays)
+        for job_id in (moved, stays):
+            self.edit(job_id, status="failed", finished=time.time(), error="offline")
+        other = Path(self.dest) / "Other"
+        job = jobs.dispatch("retry", job_id=moved, options={"dest": str(other)})
+        self.assertNotIn("scratch_identity", job)
+        self.assertEqual(job["options"]["dest"], str(other))
+        for path in old:
+            self.wait_gone(path)
+        # The same destination, also spelled out anew, keeps partial data for the retry.
+        job = jobs.dispatch("retry", job_id=stays, options={"dest": self.dest, "browser": "firefox"})
+        self.assertEqual(list(job["scratch_identity"]), ["native"])
+        time.sleep(1.5)
+        self.assertTrue((resumable / "clip.part").exists())
+
+    def test_completion_clears_the_other_downloaders_folder_and_empty_subfolders(self):
+        job_id = self.add("a")
+        earlier = self.scratch(job_id, "aria2", (".mp4.aria2", ".part"))
+        current = self.scratch(job_id, "native", ())
+        (current / "Channel - A" / "deep").mkdir(parents=True)
+        job = self.stored()[job_id]
+        request = dict(id=job_id, path=str(Path(self.dest) / "done.mp4"), status="completed", group="native",
+                       options={"dest": self.dest}, scratch_identity=job["scratch_identity"])
+        # A retry with other options changed the downloader. No recovery switch was recorded.
+        jobs._helper("--cleanup", dict(request, recovery=""), subprocess.DEVNULL).wait(timeout=10)
+        self.assertFalse(current.exists())
+        self.assertFalse(earlier.exists())
+        # A stopped attempt gives back only an empty folder.
+        earlier, current = self.scratch(job_id, "aria2"), self.scratch(job_id, "native", ())
+        job = self.stored()[job_id]
+        request.update(path="", status="stopped", scratch_identity=job["scratch_identity"])
+        jobs._helper("--cleanup", request, subprocess.DEVNULL).wait(timeout=10)
+        self.assertFalse(current.exists())
+        self.assertTrue((earlier / "clip.part").exists())
+        request.update(group="aria2")
+        jobs._helper("--cleanup", request, subprocess.DEVNULL).wait(timeout=10)
+        self.assertTrue((earlier / "clip.part").exists())
+
+    def test_unusable_folder_is_taken_back(self):
+        job_id = self.add("a")
+        job = self.stored()[job_id]
+        made = []
+        with patch.object(jobs, "_owns_scratch", return_value=False):
+            with self.assertRaisesRegex(ValueError, "Invalid transfer folder"):
+                jobs._prepare_scratch(job, "native", made)
+        self.assertEqual(len(made), 1)
+        self.assertEqual([p.name for p in Path(self.dest).iterdir() if p.name.startswith(".madn-")], [])
+        # Taking back never touches a folder that holds data.
+        path, identity = jobs._prepare_scratch(job, "native", made)
+        (path / "clip.part").touch()
+        jobs._drop_unused_scratch(path, identity)
+        self.assertTrue((path / "clip.part").exists())
+
     # take
 
     def test_take_only_queued_or_paused(self):

@@ -69,6 +69,12 @@ Ui.Panel {
   readonly property real rate: snapshot.rate
   property var formats: []
   property string formatId: ""
+  // The format an edited job came back with. It belongs to that link only:
+  // it is never part of `baseOptions` (which is saved and used for every link).
+  property string jobFormat: ""
+  // Default options that Settings shows as its own switches: choosing a preset
+  // or editing a job keeps them unless the preset or the job sets them.
+  readonly property var settingsKeys: ["completion", "engine"]
   property string inspectedTitle: ""
   property var presets: ({})
   property string presetName: ""
@@ -126,7 +132,7 @@ Ui.Panel {
       delete patch[key]
       sitePatch = patch
     }
-    if (["mode", "quality", "audio_language"].includes(key)) formatId = ""
+    if (["mode", "quality", "audio_language"].includes(key)) dropFormat()
     if (!privateKeys.includes(key)) persist.restart()
   }
 
@@ -152,10 +158,27 @@ Ui.Panel {
     reload.restart()
   }
 
+  // True when the command was taken (it runs now or waits its turn).
   function invoke(args) {
     failure = ""
-    actions.run(args)
+    return actions.run(args)
   }
+
+  function dropFormat() {
+    formatId = ""
+    jobFormat = ""
+  }
+
+  // `values` on top of the defaults, keeping what Settings switched on.
+  function withSettings(values) {
+    const kept = {}
+    for (const key of settingsKeys) if (baseOptions[key] !== undefined) kept[key] = baseOptions[key]
+    return Object.assign({}, defaults, kept, values)
+  }
+
+  // Fills a string's %1, %2 with text from outside: a "%2" inside the text
+  // must not be read as a marker by the next .arg().
+  function verbatim(text) { return String(text).replace(/%(?=\d)/g, "%\u200B") }
 
   function isSpotifyUrl(url) {
     const value = String(url || "").trim()
@@ -208,19 +231,24 @@ Ui.Panel {
 
   // "Edit options" of a queued job: it leaves the queue and its link and
   // options come back to the composer (see `actions`).
+  // One edit at a time: a second one before the first answered would lose
+  // both jobs (each leaves the queue, only one can come back).
   property string editingJob: ""
   function editJob(id) {
-    editingJob = id
-    invoke(["take", id])
+    if (editingJob !== "" || !id) return
+    if (invoke(["take", id]) !== false) editingJob = id
   }
 
   // Replace the options with those of a job (private keys are not in a listing).
+  // The job's chosen format is not an option of the panel: see `jobFormat`.
   function loadOptions(values) {
     sitePatch = {}
     optionsSheet.clearHeaderDraft()
     presetName = ""
-    formatId = ""
-    baseOptions = compatible(Object.assign({}, defaults, values || {}))
+    dropFormat()
+    const next = withSettings(values || {})
+    delete next.format_id
+    baseOptions = compatible(next)
     persist.restart()
   }
 
@@ -237,14 +265,43 @@ Ui.Panel {
     sitePatch = {}
     optionsSheet.clearHeaderDraft()
     presetName = name
-    formatId = ""
-    baseOptions = compatible(Object.assign({}, defaults, savedOptions(presets[name] || {})))
+    dropFormat()
+    const next = withSettings(savedOptions(presets[name] || {}))
+    delete next.format_id
+    baseOptions = compatible(next)
     persist.restart()
+  }
+
+  // Options → Reset: every option back to its default, the Settings switches
+  // included (they are options of that page too and count as changed).
+  function resetOptions() {
+    sitePatch = {}
+    optionsSheet.clearHeaderDraft()
+    presetName = ""
+    dropFormat()
+    baseOptions = compatible(Object.assign({}, defaults))
+    persist.restart()
+  }
+
+  // The tracks that still need review stay reachable: leaving the review page
+  // with some left puts the notice (and its Review action) back.
+  property string shownPage: "main"
+  function leftReview() {
+    const left = spotifyFlow.reviewTracks.length
+    // While the card is open it has its own "Review first".
+    if (left > 0 && spotifyFlow.session && spotifyFlow.phase === "") {
+      spotifyNotice = left === 1 ? strings.t("spotifyBannerReviewOne")
+        : strings.t("spotifyBannerReview").arg(Commons.I18n.formatNumber(left))
+      spotifyHasReview = true
+    } else if (left === 0 && spotifyHasReview) {
+      spotifyNotice = ""
+      spotifyHasReview = false
+    }
   }
 
   onLinkChanged: {
     formats = []
-    formatId = ""
+    dropFormat()
     inspectedTitle = ""
     access = ""
     drm = false
@@ -273,6 +330,8 @@ Ui.Panel {
     }
   }
   onPageChanged: {
+    if (shownPage === "review") leftReview()
+    shownPage = page
     reordering = false
     scroll.contentY = 0
     if (page !== "main") return
@@ -360,19 +419,24 @@ Ui.Panel {
       }
       // "Edit options": the job left the queue; the composer gets it back.
       // The same command without that request only removes a queued job.
-      if (request[0] === "take") {
-        const edit = root.editingJob === request[1]
+      // A plain removal answered meanwhile leaves a waiting edit alone.
+      if (request[0] === "take" && root.editingJob === request[1]) {
         root.editingJob = ""
-        if (edit && result?.url) {
+        if (result?.url) {
           root.showMain()
           composer.load(result.url, result.options || {})
+          // After load(): the new link and the new options both drop the format.
+          const format = result.options?.format_id
+          if (typeof format === "string" && /^[\w.+\/-]{1,64}$/.test(format) && root.media && root.link === result.url)
+            root.jobFormat = root.formatId = format
         }
       }
       root.refresh()
       root.refreshEarlier()
     }
     onFailure: function(message) {
-      if (request[0] === "take") root.editingJob = ""
+      // A refusal to take one more command says nothing about the one running.
+      if (!refused && request[0] === "take" && root.editingJob === request[1]) root.editingJob = ""
       root.failure = message
     }
   }
@@ -399,7 +463,7 @@ Ui.Panel {
         }
         root.inspectedTitle = data.title || ""
         root.formats = Array.isArray(data.formats) ? data.formats : []
-        root.formatId = ""
+        root.dropFormat()
         root.access = data.access || "unknown"
         root.drm = data.drm === true || root.access === "drm"
         root.failure = data.error || ""
@@ -417,6 +481,8 @@ Ui.Panel {
     onSuccess: function(result) {
       root.presets = result
       if (request[0] === "forget") root.presetName = ""
+      // The name is the chosen preset only once the preset exists.
+      else if (request[0] === "save" && result && Object.keys(result).includes(request[1])) root.presetName = request[1]
     }
     onFailure: message => root.failure = message
   }
@@ -431,9 +497,13 @@ Ui.Panel {
       waitForEnd: true
       onStreamFinished: {
         const links = text.split("\n").map(line => line.trim()).filter(link => link.length <= 8192
-          && (/^https?:\/\/\S+$/i.test(link) || root.isSpotifyUrl(link))).slice(0, 200)
+          && (/^https?:\/\/\S+$/i.test(link) || root.isSpotifyUrl(link))).slice(0, 501)
         if (clipboard.quiet) {
           if (links.length === 1 && links[0] !== root.queuedLink && !composer.linkText) composer.setLink(links[0])
+        } else if (links.length > composer.maxLinks) {
+          // The helper stops one past what a batch takes, so the real number is not known here.
+          composer.setLink(links.slice(0, composer.maxLinks).join("\n"))
+          root.failure = strings.t("composer.linksFirst").arg(Commons.I18n.formatNumber(composer.maxLinks))
         } else if (links.length > 0) composer.setLink(links.join("\n"))
         else root.failure = strings.t("noLink")
       }
@@ -461,9 +531,10 @@ Ui.Panel {
     onQueued: function(added, reviewCount) {
       root.refresh()
       if (composer.kind === "spotify" && spotifyFlow.phase === "") composer.clearLink()
-      // Queued from the review page with tracks left: stay there.
+      // Queued from the review page with tracks left: stay there. The notice
+      // offers Review on every other page (and again after leaving this one).
       const reviewing = root.page === "review" && reviewCount > 0
-      root.spotifyHasReview = reviewCount > 0 && !reviewing
+      root.spotifyHasReview = reviewCount > 0
       if (added > 0) {
         // Two whole sentences, each with its own singular.
         const done = added === 1 ? strings.t("spotifyBannerQueuedOne")
@@ -476,6 +547,17 @@ Ui.Panel {
         root.spotifyNotice = ""
         root.page = "review"
       }
+    }
+  }
+
+  // A notice about tracks to review belongs to the import it came from: it
+  // goes when that import's session is replaced or dropped.
+  Connections {
+    target: spotifyFlow
+    function onSessionChanged() {
+      if (spotifyFlow.session || !root.spotifyHasReview) return
+      root.spotifyNotice = ""
+      root.spotifyHasReview = false
     }
   }
 
@@ -612,12 +694,15 @@ Ui.Panel {
             visible: root.page === "options"
             destructive: true
             text: strings.t("sheet.reset")
-            onClicked: root.choosePreset("")
+            onClicked: root.resetOptions()
           }
           Label {
             visible: root.page === "review" && !!spotifyFlow.playlistName
             Layout.fillWidth: false
-            text: strings.t("review.left").arg(spotifyFlow.playlistName)
+            // A long name is shortened in the middle: the title and "n left" stay.
+            Layout.maximumWidth: Style.space(260)
+            elide: Text.ElideMiddle
+            text: strings.t("review.left").arg(root.verbatim(spotifyFlow.playlistName))
               .arg(Commons.I18n.formatNumber(spotifyFlow.reviewTracks.length))
             color: root.fg
             muted: true
@@ -637,7 +722,7 @@ Ui.Panel {
           text: root.spotifyNotice
           onDismissed: { root.spotifyNotice = ""; root.spotifyHasReview = false }
           Action {
-            visible: root.spotifyHasReview
+            visible: root.spotifyHasReview && root.page !== "review"
             text: strings.t("spotifyReview")
             onClicked: {
               root.spotifyNotice = ""
@@ -704,7 +789,10 @@ Ui.Panel {
             onPasteRequested: root.paste(false)
             onChanged: (key, value) => root.change(key, value)
             onPresetChosen: name => root.choosePreset(name)
-            onFormatChosen: id => root.formatId = id
+            onFormatChosen: function(id) {
+              root.jobFormat = ""
+              root.formatId = id
+            }
             onOptionsRequested: root.page = "options"
             onOpenFolderRequested: root.openFolder()
             onOptionsLoaded: values => root.loadOptions(values)
@@ -759,14 +847,14 @@ Ui.Panel {
             ready: root.ready
             onClosed: root.page = "main"
             onChanged: (key, value) => root.change(key, value)
-            onPresetNameEdited: text => root.presetName = text
+            // The name becomes the chosen preset when the save succeeded (presetCommand).
             onPresetChosen: name => root.choosePreset(name)
             onSaveRequested: function(name) {
               composer.commitFolder()
               presetCommand.run(["save", name, "--options", JSON.stringify(root.savedOptions(root.baseOptions))])
             }
             onForgetRequested: name => presetCommand.run(["forget", name])
-            onResetRequested: root.choosePreset("")
+            onResetRequested: root.resetOptions()
           }
           Studio {
             id: studio
@@ -791,6 +879,7 @@ Ui.Panel {
             catalog: strings
             foreground: root.fg
             link: root.link
+            siteApplied: Object.keys(root.sitePatch).length > 0
             options: root.options
             watchClipboard: root.watchClipboard
             concurrency: root.concurrency
@@ -809,7 +898,9 @@ Ui.Panel {
             }
             onApplyOptions: function(values) {
               root.sitePatch = values
-              root.formatId = ""
+              // An inspected choice goes with the changed options; the format
+              // of the job being edited stays with its link.
+              root.formatId = root.jobFormat
             }
             onPresetsChanged: presetCommand.run(["presets"])
           }

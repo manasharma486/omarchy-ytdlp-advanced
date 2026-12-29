@@ -92,9 +92,23 @@ class Strings(Sources):
     def test_placeholders_are_all_filled(self):
         for key, text in self.catalogs["en"].items():
             wanted = len(set(PLACEHOLDER.findall(text)))
-            for match in re.finditer(re.escape(f'catalog.t("{key}")') + r"((?:\s*\.arg\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*)", self.all):
+            for match in re.finditer(r"(fill\(\w+\.)?" + re.escape(f'catalog.t("{key}")')
+                                     + r"((?:\s*\.arg\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*)(,\s*\[[^\]]*\]\))?", self.all):
                 with self.subTest(key=key):
-                    self.assertEqual(match.group(1).count(".arg("), wanted)
+                    if match.group(1):  # fill(template, [values]): one value per placeholder
+                        self.assertEqual(match.group(2), "")
+                        self.assertEqual(len(match.group(3).split(",")) - 1, wanted)
+                    else:
+                        self.assertEqual(match.group(2).count(".arg("), wanted)
+
+    def test_names_from_files_are_filled_in_one_pass(self):
+        # A file, playlist or path name may hold "%1": it is never the template of a second .arg().
+        for source, owner in ((self.card, "card"), (self.page, "page")):
+            self.assertIn('return String(template).replace(/%([1-9])/g, (whole, digit) => Number(digit) <= values.length '
+                          '? String(values[Number(digit) - 1]) : whole)', function(source, "fill"))
+        self.assertEqual(self.card.count('card.fill(card.catalog.t("spotify.alsoRow"), [card.shorten('), 2)
+        self.assertIn('page.fill(page.catalog.t("review.exported"),', self.page)
+        self.assertNotRegex(self.all, r"\.arg\([^\n]*(?:modelData\.name|\.path\b)[^\n]*\)\.arg\(")
 
     def test_plain_text_and_bounded_views(self):
         for name, source in zip(FILES, (self.flow, self.card, self.page)):
@@ -140,7 +154,7 @@ class Helpers(Sources):
                      "json_command", "spotify.py", "ytmusic.py"):
             with self.subTest(word=word):
                 self.assertNotIn(word, self.all)
-        for word in ("install", "plan", "doctor", "disk", "export"):
+        for word in ("install", "plan", "doctor", "disk"):
             with self.subTest(action=word):
                 self.assertNotRegex(self.all, rf'"{word}"')
         self.assertEqual(set(re.findall(r"[\w.]+\.py\b", self.flow)), {"transfer.py", "toolbox.py"})
@@ -148,7 +162,8 @@ class Helpers(Sources):
         self.assertEqual(commands, ["transfer.py", "toolbox.py", "transfer.py"])  # requests, queueing, export listing
 
         transfer_actions = re.findall(r'\bqueue\(\{\s*action:\s*"(\w+)"', self.flow)
-        self.assertEqual(sorted(transfer_actions), ["import", "match", "match", "select", "show", "status"])
+        self.assertEqual(sorted(transfer_actions), ["export", "import", "match", "match", "select", "show", "show",
+                                                    "status", "status"])
         queue_ops = set(re.findall(r'\bqueuer\.operation\s*=\s*"(\w+)"', self.flow))
         queue_payload_actions = re.findall(r'const payload = \{\s*action:\s*"(\w+)"', self.flow)
         self.assertEqual(queue_ops, {"preview", "enqueue"})
@@ -156,12 +171,13 @@ class Helpers(Sources):
         # Folders are only ever listed; that request has one shape and one sender.
         listing = re.findall(r'const request = \{([^\n]*)\}', self.flow)
         self.assertEqual(listing, ['action: "exports", since: Math.floor(Date.now() / 1000) - 2592000, '
-                                   'folders: folders.filter(usableFolder).slice(-4), panel: true'])
+                                   'folders: extra, panel: true'])
+        self.assertIn("const extra = plainScan ? [] : folders.filter(usableFolder).slice(-4)", function(self.flow, "scanExports"))
         all_actions = set(re.findall(r'\baction:\s*"(\w+)"', self.all))
         self.assertEqual(all_actions, set(transfer_actions) | queue_ops | {"exports"})
         # A request is one of the literal shapes above: nothing else reaches queue().
         calls = re.findall(r"(?<!function )\bqueue\(([^\n]*)", self.flow)
-        self.assertEqual(len(calls), 6)
+        self.assertEqual(len(calls), 9)
         for call in calls:
             self.assertTrue(call.startswith("{action: "), call)
         # The path completion is the shared folder field, in the card only.
@@ -289,7 +305,53 @@ class Consent(Sources):
         self.assertIn('queue({action: "match", session: id, network: true})', function(self.flow, "finish"))
         self.assertIn('queue({action: "match", session: session.id, network: true, retry: true})',
                       function(self.flow, "retryMissing"))
-        self.assertEqual(len(re.findall(r"\bretryMissing\(", self.all)), 2)
+        # From the review page, or from the card's "Search YouTube Music" when tracks were not searched.
+        self.assertEqual(len(re.findall(r"\bretryMissing\(", self.all)), 3)
+        self.assertRegex(self.card, r'text: card\.catalog\.t\("spotify\.searchNow"\)\s*onClicked: card\.flow\.retryMissing\(\)')
+        # The card says what matching sends, above the button that starts it, whenever that button shows.
+        hint = self.card.index('text: card.catalog.t("spotify.networkHint")')
+        self.assertLess(hint, self.card.index('text: card.catalog.t("spotify.useFile")'))
+        self.assertRegex(self.card, r'Label \{\s*visible: card\.flow\.searchAvailable\s*text: card\.catalog\.t\("spotify\.networkHint"\)')
+        self.assertIn("YouTube Music", self.catalogs["en"]["spotify.networkHint"])
+
+    def test_earlier_imports_open_without_import_or_search(self):
+        for name in ("listSessions", "openSession", "exportList", "clearChoice"):
+            body = function(self.flow, name)
+            with self.subTest(function=name):
+                for word in ("import", "own", "network", "match\"", "pipeline = true", "beginQueue"):
+                    self.assertNotIn(word, body)
+        self.assertIn('queue({action: "status", sessions: true})', function(self.flow, "listSessions"))
+        opening = function(self.flow, "openSession")
+        self.assertLess(opening.index('if (working || phase !== "found" || !/^[0-9a-f]{16}$/.test(name)) return'),
+                        opening.index('queue({action: "show", session: name})'))
+        # The saved playlists are read only after the click on "Earlier imports…".
+        self.assertEqual(len(re.findall(r"\blistSessions\(", self.all)), 2)
+        self.assertRegex(self.card, r'text: card\.catalog\.t\("spotify\.earlier"\)\s*onClicked: \{\s*card\.earlier = true\s*'
+                                    r"card\.flow\.listSessions\(\)")
+        self.assertIn("data.sessions.slice(0, 6)", function(self.flow, "finish"))
+
+    def test_search_failures_are_not_counted_as_not_found(self):
+        publish = function(self.flow, "publish")
+        self.assertIn('else if (track.outcome === "missing") missing += 1', publish)
+        self.assertIn("else unsearched += 1", publish)
+        self.assertIn("downloadCount = distinct.size", publish)  # a repeated track is queued once
+        done = function(self.flow, "finish")
+        self.assertIn('track.outcome === "error"', done)
+        self.assertIn('fail(catalog.t("spotify.searchFailed").arg(Commons.I18n.formatNumber(failed)))', done)
+        self.assertRegex(self.card, r"card\.flow\.downloadCount === 1 \? card\.catalog\.t\(\"spotify\.downloadOne\"\)")
+
+    def test_review_page_export_and_clear(self):
+        export = function(self.flow, "exportList")
+        self.assertLess(export.index('!["csv", "json", "links"].includes(format) || !usableFolder(dest)'), export.index("queue("))
+        self.assertIn('queue({action: "export", session: session.id, format: format, dest: dest})', export)
+        self.assertRegex(self.page, r"onClicked: page\.flow\.exportList\(page\.format, target\.text\.trim\(\)\)")
+        clear = function(self.flow, "clearChoice")
+        self.assertIn("select(index, null)", clear)
+        self.assertRegex(self.page, r'text: page\.catalog\.t\("review\.clear"\)\s*onClicked: page\.flow\.clearChoice\(line\.row\)')
+        # Only the user's own choice counts as chosen, so a cleared row is not offered for download.
+        self.assertIn("if (selectedId(data.match) && data.match.corrected === true) next[index] = true", function(self.flow, "finish"))
+        # The track that was just queued gives way to the next one that needs a decision.
+        self.assertIn("if (expanded >= 0 && !openQueued && isQueued(expanded) && visible) openFirst()", self.page)
         self.assertRegex(self.page, r'text: page\.catalog\.t\("review\.retry"\)\s*onClicked: page\.flow\.retryMissing\(\)')
 
     def test_search_missing_is_handled(self):
@@ -370,7 +432,9 @@ class Watch(Sources):
         present = function(self.flow, "present")
         self.assertLess(present.index('if (!shown || phase === "") return'), present.index("queue("))
         self.assertLess(present.index('if (!shown || phase === "") return'), present.index("scanExports()"))
-        self.assertEqual(self.all.count('queue({action: "status"})'), 1)
+        # The card asks only whether the search is installed; the saved playlists are not read for it.
+        self.assertIn('queue({action: "status", sessions: false})', present)
+        self.assertEqual(self.all.count('action: "status"'), 2)
         # Ten minutes from the click, on every path that lists.
         opening = function(self.flow, "openExportify")
         self.assertIn("watchSince = Math.floor(Date.now() / 1000)", opening)
@@ -414,10 +478,18 @@ class Watch(Sources):
         for check in ('text.charAt(0) === "/"', "text.length <= 4096", '!text.split("/").includes("..")'):
             with self.subTest(check=check):
                 self.assertIn(check, usable)
-        self.assertIn("foldersEdited(folders.concat([folder]).slice(-8))", function(self.flow, "remember"))
-        # A remembered folder that is gone is dropped instead of failing every listing.
+        self.assertIn("text === text.trim()", usable)  # what the backend refuses is never sent
+        # As many folders are kept as one listing looks at; one picked again moves to the end.
+        remember = function(self.flow, "remember")
+        self.assertIn("const next = folders.filter(item => item !== folder).concat([folder]).slice(-4)", remember)
+        self.assertIn("foldersEdited(next)", remember)
+        # A remembered folder that is gone is dropped instead of failing every listing, and a
+        # listing refused for another reason is repeated for the download folder alone.
         self.assertIn("/^Not an existing folder: (.+)$/.exec(", landed)
-        self.assertIn("foldersEdited(folders.filter(folder => folder !== gone[1]))", landed)
+        self.assertIn("foldersEdited(folders.filter(folder => folder !== lost[0]))", landed)
+        self.assertIn("if (scanner.extras === 0) return", landed)
+        self.assertIn("else plainScan = true", landed)
+        self.assertIn("onFoldersChanged: plainScan = false", self.flow)
 
     def test_cancel_keeps_a_queued_import_for_review(self):
         cancel = function(self.flow, "cancel")

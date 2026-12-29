@@ -36,6 +36,9 @@ ColumnLayout {
   readonly property string siteHost: preferences.selectedHost
   readonly property bool siteLoaded: preferences.loaded
   readonly property bool siteResolving: preferences.resolving
+  // Whether the panel's options still carry site settings (its site patch is
+  // not empty). The panel binds it; the "Applied" badge follows it.
+  property bool siteApplied: true
 
   // Health, as the panel and the render scripts know it.
   property alias engines: health.engines
@@ -45,6 +48,7 @@ ColumnLayout {
   property alias channel: health.channel
   property alias check: health.check
   property alias musicSearch: health.musicSearch
+  property alias service: health.service
   readonly property bool busy: health.busy
   readonly property bool engineMissing: health.engineMissing
   readonly property bool programMissing: health.programMissing
@@ -175,6 +179,7 @@ ColumnLayout {
       foreground: root.foreground
       link: root.link
       options: root.options
+      patchApplied: root.siteApplied
       // Use this binding's change signal so lookup sees the new host
       // synchronously even when its cache is already populated.
       onLinkChanged: {

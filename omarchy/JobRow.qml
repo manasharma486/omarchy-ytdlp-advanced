@@ -153,6 +153,14 @@ ColumnLayout {
     return date.toLocaleString(locale, Locale.ShortFormat)
   }
 
+  // A file size: "412 MiB", "1.4 GiB". "" for nothing.
+  function size(bytes) {
+    if (!(bytes > 0)) return ""
+    const mib = bytes / 1048576
+    return mib >= 1024 ? catalog.t("downloads.sizeGiB").arg(Commons.I18n.formatNumber(mib / 1024, 1))
+      : catalog.t("downloads.sizeMiB").arg(Commons.I18n.formatNumber(mib, mib >= 10 ? 0 : 1))
+  }
+
   readonly property string meta: {
     const j = row.job
     const parts = []
@@ -167,7 +175,11 @@ ColumnLayout {
     } else if (row.finished) {
       const date = row.when(j.finished > 0 ? j.finished : j.created)
       if (date) parts.push(date)
-      if (row.completed) parts.push(row.modeLabel(j.options?.mode))
+      if (row.completed) {
+        parts.push(row.modeLabel(j.options?.mode))
+        // The size of the finished file, when the listing carries it.
+        if (row.size(j.bytes)) parts.push(row.size(j.bytes))
+      }
       else if (row.failed && row.access !== "unknown" && row.access !== "public") parts.push(row.catalog.t("access." + row.access))
       else parts.push(row.statusLabel())
     } else {

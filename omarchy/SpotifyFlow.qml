@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell.Io
+import qs.Commons as Commons
 
 // Controller for the Spotify import (Exportify file → YouTube Music matches →
 // queue). Not visual: the panel owns one instance; SpotifyCard shows its phases
@@ -33,11 +34,17 @@ import Quickshell.Io
 //        matching: bool        a match is running (also "Search again" from the review page)
 //        queueing: bool        downloads are being handed to the queue
 //        playlistName: string              name of the imported playlist
-//        trackCount, matchedCount, reviewCount, missingCount: int
-//                              counts of the imported playlist: matchedCount = tracks that
-//                              "Download n tracks" would queue, reviewCount = uncertain matches,
-//                              missingCount = not found (both are listed on the review page)
-//        chosenCount: int      tracks chosen on the review page and not queued yet
+//        trackCount, matchedCount, reviewCount, missingCount, unsearchedCount: int
+//                              counts of the imported playlist, in rows: matchedCount = rows with a
+//                              match, reviewCount = uncertain matches, missingCount = searched and not
+//                              found, unsearchedCount = not searched or the search failed (the last
+//                              three are listed on the review page)
+//        downloadCount: int    what "Download n tracks" would queue: the distinct matches (a track
+//                              that repeats in the playlist is downloaded once)
+//        chosenCount: int      distinct matches chosen on the review page and not queued yet
+//        sessions: [object]    earlier imports, newest first, after listSessions() = {id, name,
+//                              count, matched}
+//        exported: object|null the match list written by the last exportList() = {path, rows, skipped}
 //        destination: string   the folder the tracks are saved to (<dest>/<playlist name>)
 //        needsAuthConfirm: bool the options carry sign-in or network settings (browser, cookies, proxy,
 //                              headers): queueing needs authConfirmed first
@@ -48,7 +55,8 @@ import Quickshell.Io
 //        tracks: [track]       every track of the session; track = {index, title, artist, duration:
 //                              seconds, outcome: "matched" | "uncertain" | "missing" | "error" | "none",
 //                              score: 0..1, selected: candidate id or "", chosen: candidate id or "",
-//                              skipped: bool, queued: bool, spotifyId, error, candidates: [{id, title,
+//                              corrected: bool (the match is the user's own choice, also from an earlier
+//                              import), skipped: bool, queued: bool, spotifyId, error, candidates: [{id, title,
 //                              artist, duration, score: 0..1, url}]}
 //        reviewTracks: [track] the tracks that still need a decision
 //        busy: bool            a helper process is running
@@ -62,18 +70,25 @@ import Quickshell.Io
 //        selectFile(path)      make a listed candidate the selected file
 //        pickFile(path)        select a file typed by the user ("~" allowed) and remember its folder
 //        addFolder(path)       remember a folder typed by the user and list the exports in it
-//        useFile(path)         the user's consent that the playlist is theirs: import the file and
-//                              match it → "matching" → "confirm"
+//        useFile(path)         the user's consent that the playlist is theirs and that its tracks are
+//                              searched on YouTube Music: import the file and match it → "matching" →
+//                              "confirm"
+//        listSessions()        read the earlier imports into `sessions` (local, no network)
+//        openSession(id)       reopen an earlier import as it was saved → "confirm"; nothing is searched
 //        cancel()              stop watching/matching and drop an import that was not confirmed →
 //                              ""; the session of an import that was already queued stays
 //        stopWork()            stop a running match or queueing without leaving the phase
 //        confirm()             queue the matched tracks → "" and queued(added, reviewCount)
 //        choose(index, candidateId)   review: use that candidate for track `index`
 //        chooseLink(index, url)       review: use a pasted YouTube Music link
+//        clearChoice(index)           review: drop the user's own choice for that track
 //        skip(index)                  review: leave the track out (again: put it back)
 //        listen(index, candidateId)   review: open the candidate in the browser
 //        openTrack(index)             review: open the track on open.spotify.com
-//        retryMissing()               review: search again for the tracks that were not found
+//        retryMissing()               search YouTube Music again for the tracks that were not found
+//                                     or not searched
+//        exportList(format, path)     review: write the match list ("csv" | "json" | "links") to a new
+//                                     file → `exported`
 //        queueChosen()                review: queue the chosen tracks → queued(added, reviewCount)
 //   sig  queued(int added, int reviewCount)   downloads were queued; reviewCount tracks still need review
 //        failure(string message)
@@ -106,7 +121,12 @@ Item {
   property int matchedCount: 0
   property int reviewCount: 0
   property int missingCount: 0
-  readonly property int chosenCount: tracks.filter(track => track.chosen && !track.skipped && !track.queued).length
+  property int unsearchedCount: 0
+  property int downloadCount: 0
+  readonly property int chosenCount: new Set(tracks.filter(track => track.chosen && !track.skipped && !track.queued)
+    .map(track => track.chosen)).size
+  property var sessions: []
+  property var exported: null
   readonly property bool needsAuthConfirm: !!(options?.browser || options?.cookies_file || options?.proxy
     || options?.referer || Object.keys(options?.headers || {}).length)
   property bool authConfirmed: false
@@ -147,6 +167,7 @@ Item {
   property string operation: ""
   property bool settling: false
   property bool pipeline: false   // import → show → match → "confirm"
+  property bool reopening: false  // show of an earlier import → "confirm"
 
   // Chunked toolbox.py preview → enqueue (at most 500 links per call).
   property var queueChunks: []
@@ -168,7 +189,9 @@ Item {
   property var watchSeen: ({})    // new exports of the last poll: path → "modified:tracks"
   property bool autoPicked: false // the selected file was selected by a listing, not by the user
   property int scanToken: 0
+  property bool plainScan: false  // the backend refused the remembered folders: list the download folder alone
 
+  onFoldersChanged: plainScan = false
   onOptionsChanged: authConfirmed = false
 
   function expand(path) {
@@ -199,7 +222,7 @@ Item {
       index: item.index, title: String(track.title || ""), artist: names(track.artists),
       duration: Math.max(0, Math.round(Number(track.duration_ms || 0) / 1000)),
       outcome: outcomeOf(match), score: Math.max(0, Math.min(1, Number(match?.confidence) || 0)),
-      selected: chosen, chosen: picked[item.index] ? chosen : "",
+      selected: chosen, chosen: picked[item.index] ? chosen : "", corrected: chosen !== "" && match.corrected === true,
       skipped: !!omitted[item.index], queued: !!sent[item.index],
       spotifyId: /^[A-Za-z0-9]{22}$/.test(String(track.spotify_id || "")) ? String(track.spotify_id) : "",
       error: match?.status === "error" ? String(match.error || "").slice(0, 400) : "",
@@ -211,18 +234,23 @@ Item {
   }
   function publish() {
     const list = rows.map(item => view(item))
-    let matched = 0, review = 0, missing = 0
+    // A failed or missing search is not "not found": those rows are counted apart.
+    let matched = 0, review = 0, missing = 0, unsearched = 0
+    const distinct = new Set()
     for (const track of list) {
       if (track.skipped || track.queued) continue
-      if (track.selected) matched += 1
+      if (track.selected) { matched += 1; distinct.add(track.selected) }
       else if (track.outcome === "uncertain") review += 1
-      else missing += 1
+      else if (track.outcome === "missing") missing += 1
+      else unsearched += 1
     }
     tracks = list
     trackCount = list.length
     matchedCount = matched
     reviewCount = review
     missingCount = missing
+    unsearchedCount = unsearched
+    downloadCount = distinct.size
   }
   function dropSession() {
     rows = []
@@ -232,13 +260,14 @@ Item {
     anyQueued = false
     session = null
     playlistName = ""
+    exported = null
     publish()
   }
 
   function present(on) {
     shown = !!on
     if (!shown || phase === "") return
-    if (!transfer.running && !pending.length) queue({action: "status"})
+    if (!transfer.running && !pending.length) queue({action: "status", sessions: false})
     if (phase === "found") { watchExpired(); scanExports() }
   }
   function start(linkOrPath) {
@@ -288,7 +317,9 @@ Item {
   }
   function usableFolder(path) {
     const text = String(path || "")
-    return text.charAt(0) === "/" && text.length <= 4096 && !/[\x00-\x1f\x7f]/.test(text) && !text.split("/").includes("..")
+    // The same shape the backend accepts: one folder it refuses would fail the whole listing.
+    return text.charAt(0) === "/" && text.length <= 4096 && text === text.trim() && !/[\x00-\x1f\x7f]/.test(text)
+      && !text.split("/").includes("..")
   }
   // One listing of the download folder and the remembered folders: the
   // playlist exports of the last thirty days. Listing reads; it imports nothing.
@@ -300,7 +331,9 @@ Item {
     scanner.output = ""
     scanner.gotOutput = false
     scanner.exited = false
-    const request = {action: "exports", since: Math.floor(Date.now() / 1000) - 2592000, folders: folders.filter(usableFolder).slice(-4), panel: true}
+    const extra = plainScan ? [] : folders.filter(usableFolder).slice(-4)
+    scanner.extras = extra.length
+    const request = {action: "exports", since: Math.floor(Date.now() / 1000) - 2592000, folders: extra, panel: true}
     scanner.payload = JSON.stringify(request)
     scanner.stdinEnabled = true
     scanner.running = true
@@ -317,12 +350,16 @@ Item {
       catch (e) { data = null }
     }
     if (data && data.event === "error") {
+      if (scanner.extras === 0) return
       // A remembered folder that is gone (an unplugged drive) is forgotten, then the rest is listed.
-      const gone = /^Not an existing folder: (.+)$/.exec(String(data.error || ""))
-      if (gone && folders.includes(gone[1])) {
-        foldersEdited(folders.filter(folder => folder !== gone[1]))
-        Qt.callLater(flow.scanExports)
-      }
+      // The message is cut at 400 characters, so a long path arrives as its beginning.
+      const message = String(data.error || "")
+      const gone = /^Not an existing folder: (.+)$/.exec(message)
+      const lost = gone ? folders.filter(folder => folder === gone[1] || (message.length >= 400 && folder.startsWith(gone[1]))) : []
+      if (lost.length === 1) foldersEdited(folders.filter(folder => folder !== lost[0]))
+      // Refused for any other reason: the download folder is still listed, without the remembered ones.
+      else plainScan = true
+      Qt.callLater(flow.scanExports)
       return
     }
     if (!data || data.event !== "done" || !Array.isArray(data.exports)) return
@@ -369,8 +406,11 @@ Item {
     autoPicked = false
   }
   function remember(folder) {
-    if (!usableFolder(folder) || folders.includes(folder)) return
-    foldersEdited(folders.concat([folder]).slice(-8))
+    if (!usableFolder(folder)) return
+    // Newest last, and no more than one listing looks at: a folder picked again moves to the end.
+    const next = folders.filter(item => item !== folder).concat([folder]).slice(-4)
+    if (next.length === folders.length && next.every((item, at) => item === folders[at])) return
+    foldersEdited(next)
   }
   function pickFile(path) {
     const file = expand(path)
@@ -385,6 +425,22 @@ Item {
     if (!usableFolder(folder)) return
     remember(folder)
     Qt.callLater(flow.scanExports)
+  }
+  // Earlier imports are read on request only: listing them reads every saved playlist.
+  function listSessions() {
+    if (working || pending.length) return
+    queue({action: "status", sessions: true})
+  }
+  // Shows a saved import again. It was imported with the user's consent then; nothing is searched now.
+  function openSession(id) {
+    const name = String(id || "")
+    if (working || phase !== "found" || !/^[0-9a-f]{16}$/.test(name)) return
+    watching = false
+    watchSeen = ({})
+    watchNote = ""
+    dropSession()
+    reopening = true
+    queue({action: "show", session: name})
   }
   // The one place that tells the backend the playlist is the user's own. It is
   // called from the "Use this file" button only.
@@ -407,6 +463,7 @@ Item {
     if (!transfer.running && !queuer.running && !pending.length) return
     pending = []
     pipeline = false
+    reopening = false
     if (transfer.running) {
       transfer.ended = true
       transfer.running = false
@@ -423,6 +480,7 @@ Item {
     autoPicked = false
     authConfirmed = false
     candidates = []
+    sessions = []
     selectedFile = ""
     source = ""
     matchDone = 0
@@ -463,6 +521,10 @@ Item {
     if (working || !session || !rows[index]) return
     queue({action: "select", session: session.id, index: index, choice: choice})
   }
+  function clearChoice(index) {
+    if (!selectedId(rows[index]?.match) || rows[index].match.corrected !== true || sent[index]) return
+    select(index, null)
+  }
   function skip(index) {
     if (!rows[index] || sent[index]) return
     const next = Object.assign({}, omitted)
@@ -486,6 +548,12 @@ Item {
     matchDone = 0
     matchTotal = 0
     queue({action: "match", session: session.id, network: true, retry: true})
+  }
+  function exportList(format, path) {
+    const dest = expand(path)
+    if (working || !session || !["csv", "json", "links"].includes(format) || !usableFolder(dest)) return
+    exported = null
+    queue({action: "export", session: session.id, format: format, dest: dest})
   }
 
   function queue(request) {
@@ -513,6 +581,11 @@ Item {
   // A request of the import pipeline failed: back to where the user can act.
   function fallBack() {
     pending = []
+    if (reopening) {
+      reopening = false
+      dropSession()
+      return
+    }
     if (!pipeline) { publish(); return }
     pipeline = false
     if (operation === "match" && rows.length) {
@@ -560,6 +633,16 @@ Item {
   function finish(data) {
     if (operation === "status") {
       searchAvailable = data.ytmusicapi === true
+      if (Array.isArray(data.sessions)) {
+        const list = []
+        for (const item of data.sessions.slice(0, 6)) {
+          const id = String(item?.id || "")
+          if (/^[0-9a-f]{16}$/.test(id))
+            list.push({id: id, name: String(item.name || id).slice(0, 200), count: Number(item.count) || 0,
+              matched: Number(item.matched) || 0})
+        }
+        sessions = list
+      }
     } else if (operation === "import") {
       const id = String(data.session || "")
       if (!/^[0-9a-f]{16}$/.test(id)) { fallBack(); fail(""); return }
@@ -575,19 +658,30 @@ Item {
       session = {id: String(data.session || ""), name: String(data.name || "").slice(0, 200)}
       playlistName = session.name
       publish()
+      if (reopening) {
+        reopening = false
+        phase = "confirm"
+      }
     } else if (operation === "match") {
       publish()
       if (pipeline) {
         pipeline = false
         phase = "confirm"
       }
+      // A search that could not be made is said so; those tracks are not "not found".
+      const failed = tracks.filter(track => !track.skipped && !track.queued && track.outcome === "error").length
+      if (failed === 1) fail(catalog.t("spotify.searchFailedOne"))
+      else if (failed > 1) fail(catalog.t("spotify.searchFailed").arg(Commons.I18n.formatNumber(failed)))
+    } else if (operation === "export") {
+      exported = {path: String(data.path || "").slice(0, 4096), rows: Number(data.rows) || 0,
+        skipped: Number(data.skipped) || 0}
     } else if (operation === "select") {
       // The correction is stored per track, so repeats of that track follow it.
       const indices = Array.isArray(data.indices) ? data.indices : [data.index]
       const next = Object.assign({}, picked)
       for (const index of indices) {
         apply(index, data.match)
-        if (selectedId(data.match)) next[index] = true
+        if (selectedId(data.match) && data.match.corrected === true) next[index] = true
         else delete next[index]
       }
       picked = next
@@ -784,6 +878,7 @@ Item {
     property string payload
     property string output
     property int token
+    property int extras   // remembered folders named in the request
     property bool gotOutput
     property bool exited
     command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("../transfer.py")).replace(/^file:\/\//, ""))]

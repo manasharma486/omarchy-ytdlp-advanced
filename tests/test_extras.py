@@ -88,6 +88,13 @@ class Automation(unittest.TestCase):
         self.enqueue.assert_called_once_with(
             URL, {"live": True, "playlist": False, "wait_for_video": 60, "duration": 120})
 
+    def test_recording_drops_playlist_choices_of_the_current_options(self):
+        rule = self.cli("record", URL, "--at", "2027-06-01T10:00", "--reconnect", "3", "--options",
+                        json.dumps({"playlist": True, "playlist_items": "1-3", "playlist_reverse": True,
+                                    "mode": "audio"}))
+        self.assertEqual(rule["options"], {"playlist": False, "mode": "audio", "live": True,
+                                           "wait_for_video": 60})
+
     def test_recover_queue_failure(self):
         self.enqueue.side_effect = ValueError("secret")
         rule = self.cli("record", URL)

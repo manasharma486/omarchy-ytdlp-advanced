@@ -14,6 +14,8 @@ import qs.Ui
 //   engine.py status   once when the panel first opens (`active`), for the header dot
 //   toolbox.py doctor  each time the Settings page is shown (`shown`)
 //   transfer.py status with it: is YouTube Music search (python-ytmusicapi) there
+//   extras.py timer status   with it: is the background timer on (read only)
+//   extras.py timer install / remove   only from their buttons, next to "Auto-update"
 //   engine.py check / install / rollback / auto   only from their buttons (network)
 //   toolbox.py plan    "Install" on a missing item: asks pacman what would be installed
 //   toolbox.py install only from the plan's own button, see run()
@@ -37,6 +39,9 @@ Section {
   property var plan: null
   // Whether python-ytmusicapi can be imported; null until read.
   property var musicSearch: null
+  // Reply of `extras.py timer status | install | remove`: {installed, active, status}.
+  // Null until read. The timer runs the engine auto-update and the scheduled downloads.
+  property var service: null
   // Reply of `engine.py check` for `channel`.
   property var check: null
   // The engine picked in "Change engine"; follows the one in use until chosen.
@@ -50,6 +55,7 @@ Section {
   readonly property bool managed: channel !== "system"
   readonly property var info: engines[channel] || null
   readonly property bool busy: helper.running || engine.running
+  readonly property bool timerOn: !!service?.installed && !!service?.active
 
   // One entry per program group whose state is known.
   readonly property var programs: {
@@ -67,9 +73,17 @@ Section {
     const absent = name => catalog.t("health.notInstalled").arg(name)
     const ffmpeg = has("ffmpeg"), ffprobe = has("ffprobe")
     add(ffmpeg === null || ffprobe === null ? null : ffmpeg && ffprobe, "FFmpeg", absent("FFmpeg"), "ffmpeg", true)
+    // One JavaScript runtime is enough. The other one is still listed with its
+    // own Install, but as `spare`: it is not counted as needing attention. With
+    // neither, the Deno line carries the warning.
     const deno = has("deno"), node = has("node")
-    add(deno === null && node === null ? null : !!(deno || node), deno ? "Deno" : "Node.js",
-      catalog.t("health.noRuntime"), "deno")
+    if (deno !== null && node !== null) {
+      const other = (name, used) => catalog.t("health.spareRuntime").arg(name).arg(used)
+      add(deno, "Deno", node ? other("Deno", "Node.js") : catalog.t("health.noRuntime"), "deno")
+      add(node, "Node.js", deno ? other("Node.js", "Deno") : absent("Node.js"), "nodejs")
+      list[list.length - 2].spare = !deno && node
+      list[list.length - 1].spare = !node
+    }
     add(has("aria2c"), "aria2", absent("aria2"), "aria2")
     // Only the doctor reports these two; it names them by package.
     const packaged = name => {
@@ -89,7 +103,7 @@ Section {
   // The header dot: only what stops downloads from working.
   readonly property bool needsAttention: engineMissing || programMissing
   // The section's own summary also counts optional programs.
-  readonly property int issues: missing.length + (engineMissing ? 1 : 0)
+  readonly property int issues: missing.filter(item => !item.spare).length + (engineMissing ? 1 : 0)
 
   signal failure(string message)
   // The user picked another engine for downloads: option key and value.
@@ -113,6 +127,7 @@ Section {
       music.stdinEnabled = true
       music.running = true
     }
+    if (!background.active) background.run(["timer", "status"])
   }
 
   // "doctor" and "plan" only read. "install" is the one call that changes the
@@ -195,12 +210,19 @@ Section {
     }
     onFailure: message => health.failure(message)
   }
+  // The user timer of `extras.py`. Every action answers with the new state.
+  JsonCommand {
+    id: background
+    script: "extras.py"
+    onSuccess: result => health.service = result && typeof result === "object" ? result : null
+    onFailure: message => health.failure(message)
+  }
   // `transfer.py status` answers with one JSON line: {"event": "done", "ytmusicapi": bool, …}.
   Process {
     id: music
     property string reply
     command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("../transfer.py")).replace(/^file:\/\//, ""))]
-    onStarted: { write(JSON.stringify({action: "status", panel: true})); stdinEnabled = false }
+    onStarted: { write(JSON.stringify({action: "status", sessions: false, panel: true})); stdinEnabled = false }
     stdout: SplitParser {
       onRead: line => { if (!music.reply && line.length < 262144) music.reply = line }
     }
@@ -222,10 +244,13 @@ Section {
 
   component Mark: Label {
     property bool good: true
+    // Not there, and nothing to worry about.
+    property bool quiet: false
     Layout.fillWidth: false
     Layout.alignment: Qt.AlignVCenter
-    text: good ? "\u{F012C}" : "\u{F002A}"
-    color: good ? Commons.Color.accent : Commons.Color.warning
+    text: quiet ? "\u{F0377}" : good ? "\u{F012C}" : "\u{F002A}"
+    color: quiet ? health.foreground : good ? Commons.Color.accent : Commons.Color.warning
+    muted: quiet
     font.pixelSize: Style.font.body
     elide: Text.ElideNone
   }
@@ -363,6 +388,33 @@ Section {
       opacity: enabled ? 1 : 0.45
       onClicked: engine.run(["auto", health.channel, automatic ? "off" : "on"])
     }
+    // The timer behind "Auto-update" (and the scheduled downloads). It can be
+    // turned on here, so auto-update does not need a schedule to exist first.
+    RowLayout {
+      visible: !!health.service && (health.managed || !!health.service.installed)
+      Layout.fillWidth: true
+      spacing: Style.space(8)
+      Mark { good: health.timerOn }
+      Label {
+        color: health.foreground
+        muted: health.timerOn
+        wrapMode: Text.Wrap
+        text: health.catalog.t(health.timerOn ? "health.timerOn" : "health.timerOff")
+      }
+      Action {
+        visible: !health.timerOn
+        enabled: !background.active
+        text: health.catalog.t("downloads.timerEnable")
+        onClicked: background.run(["timer", "install"])
+      }
+      Action {
+        visible: !!health.service?.installed
+        enabled: !background.active
+        destructive: true
+        text: health.catalog.t("downloads.timerRemove")
+        onClicked: background.run(["timer", "remove"])
+      }
+    }
     Label {
       visible: !health.managed
       color: health.foreground
@@ -407,9 +459,10 @@ Section {
       required property var modelData
       Layout.fillWidth: true
       spacing: Style.space(8)
-      Mark { good: false }
+      Mark { good: false; quiet: !!lack.modelData.spare }
       Label {
         color: health.foreground
+        muted: !!lack.modelData.spare
         wrapMode: Text.Wrap
         text: lack.modelData.text
       }

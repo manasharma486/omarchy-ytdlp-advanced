@@ -100,6 +100,38 @@ print('MADN_TITLE:"ready"')
         self.assertEqual(self.row(following)["status"], "completed")
         self.assertNotIn("pid", self.row(stalled))
 
+    def test_ordinary_download_uses_a_private_folder_or_falls_back(self):
+        fake = self.home / "fake"
+        fake.write_text(fake.read_text() + "(Path.home() / (name + '.args')).write_text(chr(10).join(sys.argv))\n")
+
+        def hidden():
+            return [p.name for p in self.home.iterdir() if p.name.startswith(".madn-")]
+
+        plain = self.add("plain")
+        live = self.add("live", live=True)
+        self.worker()
+        self.assertEqual(self.row(plain)["status"], "completed", self.row(plain)["error"])
+        identity = self.row(plain)["scratch_identity"]["native"]
+        folder = jobs._scratch_path(self.row(plain), "native", identity)
+        self.assertIn("temp:" + str(folder), (self.home / "plain.args").read_text().splitlines())
+        # A live recording keeps writing beside its target.
+        self.assertNotIn("scratch_identity", self.row(live))
+        self.assertNotIn("temp:", (self.home / "live.args").read_text())
+        self.assertEqual(hidden(), [])  # Completion removed the empty folder.
+
+        # A filesystem that cannot keep a folder private: only recovery insists on one.
+        self.script.write_text(self.script.read_text().replace(
+            "def _owns_scratch(fd, identity):", "def _owns_scratch(fd, identity):\n    return False"))
+        open_, strict = self.add("open"), self.add("strict", auto_recover=True)
+        self.worker()
+        self.assertEqual(self.row(open_)["status"], "completed", self.row(open_)["error"])
+        self.assertNotIn("scratch_identity", self.row(open_))
+        self.assertNotIn("temp:", (self.home / "open.args").read_text())
+        self.assertEqual(self.row(strict)["status"], "failed")
+        self.assertIn("Invalid transfer folder", self.row(strict)["error"])
+        self.assertFalse((self.home / "strict").exists())
+        self.assertEqual(hidden(), [])
+
     def test_cleanup_timeout_preserves_success_and_reaps_child(self):
         self.script.write_text(self.script.read_text().replace("def _cleanup():", "def _cleanup():" + BLOCK))
         job = self.add("done", auto_recover=True)

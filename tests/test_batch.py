@@ -45,6 +45,12 @@ class BatchTests(unittest.TestCase):
             batch.enqueue([(1, URL)], self.options, min_free_mib=10**15)
         self.call.assert_not_called()
 
+    def test_spotify_lines_are_refused_by_line(self):
+        spotify = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"
+        with self.assertRaisesRegex(ValueError, "^Line 2: Spotify links cannot be downloaded"):
+            batch.enqueue([(1, URL), (2, spotify)], self.options, dry_run=True)
+        self.call.assert_not_called()
+
     def test_dry_run_and_duplicates(self):
         self.listing.return_value = [dict(url=URL, status="completed", options=self.options)]
         result = batch.enqueue([(1, URL), (2, URL+"b"), (3, URL+"b")], self.options, dry_run=True)

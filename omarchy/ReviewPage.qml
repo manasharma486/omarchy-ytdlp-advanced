@@ -8,8 +8,9 @@ import qs.Ui
 
 // Sub-page "Review matches" (mock-up Review): the tracks of the Spotify import
 // that still need a decision. It shows the panel's SpotifyFlow and calls its
-// review functions (choose, chooseLink, skip, listen, openTrack, retryMissing,
-// queueChosen); it owns only which track is open and whether all tracks show.
+// review functions (choose, chooseLink, clearChoice, skip, listen, openTrack,
+// retryMissing, exportList, queueChosen); it owns only which track is open,
+// whether all tracks show and the export row.
 //
 // INTERFACE
 //   in   catalog               the panel's Translations
@@ -42,6 +43,9 @@ ColumnLayout {
     && tracks.some(track => !track.queued && !track.skipped && ["missing", "error", "none"].includes(track.outcome))
   property bool all: false
   property int expanded: -1
+  property bool openQueued: false   // the open track was already queued when it was opened
+  property bool exporting: false
+  property string format: "csv"
 
   spacing: Style.space(10)
 
@@ -71,6 +75,10 @@ ColumnLayout {
     const first = tracks.find(track => page.needs(track))
     expanded = first ? first.index : -1
   }
+  // Fills %1, %2… in one pass, so a "%1" inside a path stays as it is.
+  function fill(template, values) {
+    return String(template).replace(/%([1-9])/g, (whole, digit) => Number(digit) <= values.length ? String(values[Number(digit) - 1]) : whole)
+  }
   function clock(seconds) {
     const total = Math.max(0, Math.round(Number(seconds) || 0))
     return Math.floor(total / 60) + ":" + String(total % 60).padStart(2, "0")
@@ -96,14 +104,19 @@ ColumnLayout {
     return foreground
   }
 
+  // Read from `tracks`: `lookup` may not have followed the change yet when a handler runs.
+  function isQueued(index) { return index >= 0 && tracks.some(track => track.index === index && track.queued) }
   onTracksChanged: {
-    if (expanded >= 0 && !lookup[expanded]) expanded = -1
+    if (expanded >= 0 && !tracks.some(track => track.index === expanded)) expanded = -1
+    // The open track was just queued: go on to the next one that needs a decision.
+    if (expanded >= 0 && !openQueued && isQueued(expanded) && visible) openFirst()
     if (expanded < 0 && visible) openFirst()
+    openQueued = isQueued(expanded)
     sync()
   }
   onAllChanged: sync()
-  onExpandedChanged: sync()
-  onVisibleChanged: if (visible) { all = false; openFirst(); sync() }
+  onExpandedChanged: { openQueued = isQueued(expanded); sync() }
+  onVisibleChanged: if (visible) { all = false; exporting = false; openFirst(); sync() }
   Component.onCompleted: sync()
 
   ListModel { id: rowsModel }
@@ -137,6 +150,50 @@ ColumnLayout {
       text: page.catalog.t("review.retry")
       onClicked: page.flow.retryMissing()
     }
+    Action {
+      visible: !page.flow.matching
+      selected: page.exporting
+      text: page.catalog.t("review.export")
+      onClicked: {
+        page.exporting = !page.exporting
+        if (page.exporting) target.forceActiveFocus()
+      }
+    }
+  }
+
+  // The match list as a file: written once by the backend, never over an existing file.
+  RowLayout {
+    visible: page.exporting && page.tracks.length > 0
+    Layout.fillWidth: true
+    spacing: Style.space(6)
+    Action { text: page.catalog.t("review.exportCsv"); selected: page.format === "csv"; onClicked: page.format = "csv" }
+    Action { text: page.catalog.t("review.exportJson"); selected: page.format === "json"; onClicked: page.format = "json" }
+    Action { text: page.catalog.t("review.exportLinks"); selected: page.format === "links"; onClicked: page.format = "links" }
+    TextField {
+      id: target
+      Layout.fillWidth: true
+      Layout.minimumWidth: 0
+      foreground: page.foreground
+      maximumLength: 4096
+      placeholderText: page.catalog.t("review.exportPath")
+      onAccepted: if (save.enabled) save.clicked()
+    }
+    Action {
+      id: save
+      enabled: !page.flow.working && /^(?:\/|~\/)./.test(target.text.trim())
+      text: page.catalog.t("review.exportSave")
+      onClicked: page.flow.exportList(page.format, target.text.trim())
+    }
+  }
+  Label {
+    visible: page.exporting && !!page.flow.exported
+    Layout.fillWidth: true
+    color: page.foreground
+    muted: true
+    wrapMode: Text.WrapAnywhere
+    maximumLineCount: 3
+    text: page.flow.exported ? page.fill(page.catalog.t("review.exported"),
+      [page.count(page.flow.exported.rows), page.flow.exported.path]) : ""
   }
 
   EmptyState {
@@ -342,6 +399,12 @@ ColumnLayout {
               enabled: !page.flow.working
               text: page.catalog.t("spotify.use")
               onClicked: manual.accepted()
+            }
+            Action {
+              visible: !!sheet.track.corrected && !sheet.track.queued
+              enabled: !page.flow.working
+              text: page.catalog.t("review.clear")
+              onClicked: page.flow.clearChoice(line.row)
             }
             Action {
               enabled: !sheet.track.queued

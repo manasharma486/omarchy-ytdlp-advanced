@@ -26,6 +26,22 @@ def _url(url, schemes=("http", "https")):
     return url
 
 
+SPOTIFY_REFUSED = ("Spotify links cannot be downloaded. Paste one Spotify playlist or track link "
+                   "on its own to import it with Exportify.")
+
+
+def _refuse_spotify(url):
+    """No request ever goes to Spotify, so its links never become downloader arguments."""
+    text = url.strip().lower() if isinstance(url, str) else ""
+    try:
+        host = (urlsplit(text).hostname or "").rstrip(".")
+    except ValueError:
+        host = ""
+    if (text.startswith("spotify:") or host in ("spotify.com", "spotify.link")
+            or host.endswith((".spotify.com", ".spotify.link"))):
+        raise ValueError(SPOTIFY_REFUSED)
+
+
 class Options(dict):
     def text(self, key, default="", limit=1024):
         return _text(self.get(key) or default, key, limit)
@@ -133,6 +149,7 @@ def _common(url, options):
         raise ValueError("Options must be an object")
     o = Options(options)
     _validate(o)
+    _refuse_spotify(url)
     url = _url(url)
     a = ["--ignore-config", "--no-plugin-dirs", "--no-colors", "--socket-timeout", "30"]
     a += _runtime()

@@ -241,5 +241,7 @@ def read_file(path):
     if not tracks:
         raise ValueError(f"No tracks found in {clean(path.name) or 'the file'}")
     ident = hashlib.sha256(os.fsencode(path.resolve())).hexdigest()[:16]
-    return {"kind": "file", "id": ident, "name": name or clean(path.stem) or "Imported playlist",
+    # A file that carries no name is called after itself: "evening_mix.csv" is "Evening mix".
+    stem = clean(path.stem.replace("_", " "))
+    return {"kind": "file", "id": ident, "name": name or stem[:1].upper() + stem[1:] or "Imported playlist",
             "total": len(tracks), "tracks": tracks}

@@ -47,6 +47,14 @@ class PackageInstall(unittest.TestCase):
         self.assertEqual(toolbox.package_command("ffmpeg")[:2], ["/usr/bin/pkexec", "/usr/bin/pacman"])
         with self.assertRaises(ValueError):
             toolbox.package_command("ffmpeg; rm -rf ~")
+        # Health also installs the one optional Python library Spotify matching needs.
+        self.assertEqual(toolbox.LIBRARIES, {"python-ytmusicapi"})
+        self.assertEqual(toolbox.package_command("python-ytmusicapi"),
+                         ["/usr/bin/pkexec", "/usr/bin/pacman", "-S", "--needed", "--noconfirm", "--",
+                          "python-ytmusicapi"])
+        for other in ("python-requests", "python-ytmusicapi ", "ytmusicapi", ""):
+            with self.subTest(package=other), self.assertRaises(ValueError):
+                toolbox.package_command(other)
 
     def test_install_needs_a_shown_plan(self):
         run = body(self.health, "function run(action, packageName)")
@@ -116,6 +124,31 @@ class Processes(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertIn("onClicked:", calls[0])
 
+    def test_background_timer_is_reachable_without_a_schedule(self):
+        health = read("Health")
+        # Reading the state is part of the scan; changing it is a button each.
+        self.assertIn('background.run(["timer", "status"])', body(health, "function scan()"))
+        for action in ("install", "remove"):
+            with self.subTest(action=action):
+                calls = re.findall(r'[^\n]*background\.run\(\["timer", "%s"[^\n]*' % action, health)
+                self.assertEqual(len(calls), 1)
+                self.assertIn("onClicked:", calls[0])
+        # The row sits in "Change engine", after the Auto-update toggle, and needs no rule.
+        card = body(health, "Card {\n    visible: health.changing")
+        self.assertLess(card.index('engine.run(["auto"'), card.index('background.run(["timer", "install"]'))
+        self.assertIn("visible: !!health.service && (health.managed || !!health.service.installed)", card)
+        self.assertNotIn("rules", health)
+
+    def test_each_javascript_runtime_has_its_own_line(self):
+        health = read("Health")
+        programs = body(health, "readonly property var programs:")
+        self.assertIn('"deno")', programs)
+        self.assertIn('"nodejs")', programs)
+        for package in ("deno", "nodejs"):
+            self.assertEqual(toolbox.package_command(package)[-1], package)
+        # The runtime that is not needed is listed but is not an issue.
+        self.assertIn("missing.filter(item => !item.spare).length", health)
+
     def test_release_notes_open_only_a_web_address(self):
         health = read("Health")
         self.assertEqual(health.count("Qt.openUrlExternally"), 1)
@@ -147,6 +180,19 @@ class Page(unittest.TestCase):
         portable = body(prefs, "function portable()")
         for key in ("browser", "cookies", "proxy", "headers", "dest", "engine", "completion"):
             self.assertNotIn(f'"{key}', portable)
+
+    def test_applied_site_follows_what_is_applied(self):
+        settings, prefs = read("SettingsView"), read("Preferences")
+        # A site-list reply re-applies only for a link host not answered yet, so
+        # "Apply now" on another site survives reopening Settings.
+        reply = body(prefs, "onSuccess: function(result) {\n      const changed")
+        self.assertIn("if (changed || prefs.resolvedHost !== prefs.selectedHost) prefs.applyCurrent()", reply)
+        self.assertNotIn("prefs.appliedHost !== prefs.selectedHost", reply)
+        self.assertIn("resolvedHost = selectedHost", body(prefs, "function applyCurrent(fromLookup)"))
+        self.assertNotIn("resolvedHost", body(prefs, "function applySite(host)"))
+        # The badge is dropped when the panel drops the site settings.
+        self.assertIn('onPatchAppliedChanged: if (!patchApplied) appliedHost = ""', prefs)
+        self.assertIn("patchApplied: root.siteApplied", settings)
 
     def test_import_is_previewed_first(self):
         prefs = read("Preferences")

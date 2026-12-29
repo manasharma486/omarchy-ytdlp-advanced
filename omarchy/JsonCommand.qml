@@ -11,19 +11,26 @@ Process {
   property bool active: false
   signal success(var result)
   signal failure(string message)
+  // True while `failure` reports a request that run() did not take. `request`
+  // is then still the one that is running, not the one refused.
+  property bool refused: false
 
+  // False when the request was refused (reported through `failure`).
   function run(args) {
-    if (pending.length >= 16) {
-      failure("Too many pending requests. Please try again later.")
-      return
-    }
+    if (pending.length >= 16) return refuse(strings.t("requestBusy"))
     let remaining = 32768
-    if (args.length > 32 || args.some(arg => (remaining -= String(arg).length) < 0)) {
-      failure("Request is too large.")
-      return
-    }
+    if (args.length > 32 || args.some(arg => (remaining -= String(arg).length) < 0))
+      return refuse(strings.t("requestTooLarge"))
     pending.push(args.slice())
     if (!active) next()
+    return true
+  }
+
+  function refuse(message) {
+    refused = true
+    failure(message)
+    refused = false
+    return false
   }
 
   function next() {

@@ -19,6 +19,8 @@ import qs.Ui
 // It owns no download state: every choice leaves as a signal and comes back
 // through `options`. Several pasted links are kept in `batchLinks` and the
 // field shows "3 links pasted"; editing or clearing the field ends the batch.
+// Links typed by hand stay text until Enter or Download: only a paste (more
+// than one character arriving at once) turns into a batch on its own.
 ColumnLayout {
   id: composer
 
@@ -69,8 +71,12 @@ ColumnLayout {
   readonly property string batchFile: pathLike && /\.txt$/i.test(source) ? source : ""
   readonly property string kind: batchLinks.length > 0 || batchFile !== "" ? "batch"
     : spotifyLink || (pathLike && /\.csv$/i.test(source)) ? "spotify" : "single"
-  // The single link a download, an inspection or a schedule would use.
-  readonly property string link: kind === "single" ? source : ""
+  // The single link a download, an inspection or a schedule would use. The
+  // field is long enough for a pasted list; one link is not.
+  readonly property string link: kind === "single" && source.length <= maxLinkLength ? source : ""
+  readonly property int maxLinkLength: 8192
+  // What the batch helper accepts (batch.py).
+  readonly property int maxLinks: 500
   // "" | "schedule" | "record" | "subscribe": the card chosen from the Download menu.
   property string scheduleKind: ""
   // Which card shows: "" | "spotify" | "batch" | "schedule".
@@ -90,6 +96,12 @@ ColumnLayout {
   }
   property bool editingFolder: false
   readonly property bool menuOpen: moreMenu.opened || downloadMenu.opened
+  // Downloads would sign in: the browser's name, or "@cookies" for a cookies
+  // file. "" when neither is set. Shown beside the Options link.
+  readonly property string signIn: {
+    const browser = String(options.browser || "").split(/[:+]/)[0].slice(0, 24)
+    return browser ? browser.charAt(0).toUpperCase() + browser.slice(1) : options.cookies_file ? "@cookies" : ""
+  }
 
   signal submitted()
   signal inspectRequested()
@@ -107,15 +119,21 @@ ColumnLayout {
   signal settingsRequested()
   signal failure(string message)
 
-  // The http(s) links in a piece of text, in order (at most 200).
+  // The http(s) links in a piece of text, in order.
   function linksIn(text) {
-    return String(text || "").split(/\s+/).filter(part => /^https?:\/\/\S+$/i.test(part)).slice(0, 200)
+    return String(text || "").split(/\s+/).filter(part => part.length <= maxLinkLength && /^https?:\/\/\S+$/i.test(part))
+  }
+  // Keep what the batch helper takes and say so when links were left out.
+  function bounded(found) {
+    if (found.length <= maxLinks) return found
+    failure(catalog.t("composer.linksKept").arg(Commons.I18n.formatNumber(maxLinks)).arg(Commons.I18n.formatNumber(found.length)))
+    return found.slice(0, maxLinks)
   }
   // Put text in the field. Text with two or more links becomes a batch.
   function setLink(text) {
     const found = linksIn(text)
     if (found.length >= 2) {
-      batchLinks = found
+      batchLinks = bounded(found)
       urlField.text = batchLabel
     } else {
       batchLinks = []
@@ -130,6 +148,7 @@ ColumnLayout {
     focusLink()
   }
   function clearLink() {
+    scheduleKind = ""
     batchLinks = []
     urlField.clear()
   }
@@ -143,28 +162,61 @@ ColumnLayout {
     folder.commit()
     editingFolder = false
   }
-  // The user edited the field: keep `batchLinks` and the text in step.
+  // The text of the field before the change being absorbed.
+  property string lastText: ""
+  // What a change put into the field: the part of `now` between the start and
+  // the end it shares with `before`.
+  function inserted(before, now) {
+    let head = 0
+    while (head < before.length && head < now.length && before[head] === now[head]) head++
+    let tail = 0
+    while (tail < before.length - head && tail < now.length - head
+           && before[before.length - 1 - tail] === now[now.length - 1 - tail]) tail++
+    return now.slice(head, now.length - tail)
+  }
+  // The field changed: keep `batchLinks` and the text in step.
   function absorb() {
+    const added = inserted(lastText, urlField.text)
+    lastText = urlField.text
     if (batchLinks.length > 0) {
       if (urlField.text === batchLabel) return
-      const rest = urlField.text.replace(batchLabel, "")
+      // Any edit ends the batch. The label is never a link: only what the
+      // user typed or pasted into it stays.
       batchLinks = []
-      if (rest !== urlField.text) {
-        urlField.text = rest
-        return
-      }
+      lastText = added
+      urlField.text = added
     }
-    const found = linksIn(urlField.text)
+    // A paste of several links is a batch; links typed one character at a
+    // time are left alone until Enter or Download (see collapse()).
+    if (added.length < 2) return
+    let found = linksIn(urlField.text)
+    // The field was full: the last link may have been cut.
+    if (urlField.text.length >= urlField.maximumLength) {
+      found = found.slice(0, -1)
+      failure(catalog.t("composer.linksCut"))
+    }
     if (found.length >= 2) {
-      batchLinks = found
+      batchLinks = bounded(found)
       urlField.text = batchLabel
     }
   }
-  // What Enter and the main part of the Download button do.
-  function primary() {
+  // Several links typed by hand become a batch. True when that happened.
+  function collapse() {
+    if (kind !== "single" || linksIn(source).length < 2) return false
+    setLink(source)
+    return true
+  }
+  // Download now, whatever card is open.
+  function download() {
     if (kind === "batch") batchCard.submit()
-    else if (kind === "single" && scheduleKind !== "") scheduleCard.submit()
-    else if (kind === "single") submitted()
+    else if (!collapse() && kind === "single") submitted()
+  }
+  // What Enter does: the open card's action, otherwise a download.
+  function primary() {
+    // Links typed by hand first become a batch; the next Enter acts on it.
+    if (collapse()) return
+    if (kind === "single" && scheduleKind !== "") scheduleCard.submit()
+    else download()
   }
   // Esc: close what is open here. False when there was nothing to close.
   function dismiss() {
@@ -174,10 +226,17 @@ ColumnLayout {
     else return false
     return true
   }
+  // The Download menu. "Download now" downloads even while a schedule card is
+  // open; a batch can only be downloaded now.
   function pickDownload(value) {
-    if (value === "now") primary()
-    else scheduleKind = value
+    if (value === "now") {
+      scheduleKind = ""
+      download()
+    } else if (kind === "single") scheduleKind = value
   }
+
+  // The label follows the language; the field must keep showing the label.
+  onBatchLabelChanged: if (batchLinks.length > 0 && urlField.text !== batchLabel) urlField.text = batchLabel
 
   onVisibleChanged: if (!visible && editingFolder) closeFolder()
   onKindChanged: {
@@ -214,7 +273,8 @@ ColumnLayout {
       Layout.fillWidth: true
       Layout.minimumWidth: 0
       foreground: composer.foreground
-      maximumLength: 8192
+      // Room for a pasted list of links; one link is bounded by `maxLinkLength`.
+      maximumLength: 1048576
       placeholderText: composer.catalog.t("composer.link")
       trailingPadding: pasteButton.width + Style.space(8)
       onTextChanged: composer.absorb()
@@ -241,17 +301,18 @@ ColumnLayout {
           : composer.catalog.t("composer.download")
         enabled: composer.kind === "batch" ? batchCard.canSubmit && !batchCard.busy
           : composer.kind === "single" && composer.canSubmit && !composer.submitting
-        onClicked: composer.kind === "batch" ? batchCard.submit() : composer.submitted()
+        onClicked: composer.download()
       }
       Action {
         id: arrow
-        visible: composer.kind === "single"
+        visible: composer.kind !== "spotify"
         primary: true
         Layout.fillHeight: true
         iconText: "\u{F0140}"
         iconSize: Style.font.body
         tooltipText: composer.catalog.t("composer.downloadMenu")
-        enabled: composer.canSubmit && !composer.submitting
+        enabled: composer.kind === "batch" ? batchCard.canSubmit && !batchCard.busy
+          : composer.canSubmit && !composer.submitting
         onClicked: downloadMenu.opened ? downloadMenu.close() : downloadMenu.open()
         PopMenu {
           id: downloadMenu
@@ -260,9 +321,12 @@ ColumnLayout {
           foreground: composer.foreground
           options: [
             {value: "now", label: composer.catalog.t("composer.downloadNow"), icon: "\u{F01DA}"},
-            {value: "schedule", label: composer.catalog.t("composer.scheduleMenu"), icon: "\u{F0954}"},
-            {value: "record", label: composer.catalog.t("composer.recordMenu"), icon: "\u{F044A}"},
-            {value: "subscribe", label: composer.catalog.t("composer.subscribeMenu"), icon: "\u{F009A}"}
+            {value: "schedule", label: composer.catalog.t("composer.scheduleMenu"), icon: "\u{F0150}",
+             enabled: composer.kind === "single"},
+            {value: "record", label: composer.catalog.t("composer.recordMenu"), icon: "\u{F0EC3}",
+             enabled: composer.kind === "single"},
+            {value: "subscribe", label: composer.catalog.t("composer.subscribeMenu"), icon: "\u{F009C}",
+             enabled: composer.kind === "single"}
           ]
           onChosen: value => composer.pickDownload(value)
         }
@@ -305,6 +369,14 @@ ColumnLayout {
       }
     }
     Item { Layout.fillWidth: true }
+    // Downloads would use a browser's sign-in or a cookies file: say so here,
+    // not only in Options.
+    Badge {
+      visible: composer.signIn !== ""
+      text: "\u{F0306}  " + (composer.signIn === "@cookies" ? composer.catalog.t("composer.cookies") : composer.signIn)
+      Accessible.name: composer.signIn === "@cookies" ? composer.catalog.t("composer.signInCookies")
+        : composer.catalog.t("composer.signInBrowser").arg(composer.signIn)
+    }
     Action {
       iconText: "\u{F062E}"
       iconSize: Style.font.body
@@ -343,16 +415,17 @@ ColumnLayout {
         .concat(Object.keys(composer.presets).sort().map(name => ({value: name, label: composer.catalog.t("composer.preset").arg(name)})))
       onChanged: value => composer.presetChosen(value)
     }
-    Item { Layout.fillWidth: true }
+    // Takes the room that is left; a long folder is shortened in the middle.
     Label {
       visible: !composer.editingFolder
-      Layout.fillWidth: false
-      Layout.maximumWidth: Style.space(200)
+      Layout.minimumWidth: 0
+      horizontalAlignment: Text.AlignRight
       text: composer.catalog.t("composer.savingTo").arg(composer.shownDest)
       color: composer.foreground
       muted: true
       elide: Text.ElideMiddle
     }
+    Item { visible: composer.editingFolder; Layout.fillWidth: true }
     Action {
       visible: !composer.editingFolder
       text: composer.catalog.t("composer.change")
@@ -406,7 +479,7 @@ ColumnLayout {
   }
 
   Card {
-    visible: !!composer.access || !!composer.inspectedTitle || composer.formats.length > 0
+    visible: !!composer.access || !!composer.inspectedTitle || composer.formats.length > 0 || composer.formatId !== ""
     foreground: composer.foreground
     Label {
       visible: !!composer.inspectedTitle
@@ -443,16 +516,21 @@ ColumnLayout {
       Item { visible: !composer.drm; Layout.fillWidth: true }
     }
     Picker {
-      visible: composer.formats.length > 0
+      visible: composer.formats.length > 0 || composer.formatId !== ""
       enabled: composer.media
       opacity: enabled ? 1 : 0.45
       Layout.fillWidth: true
       Layout.preferredWidth: -1
       current: composer.formatId
-      options: [{value: "", label: composer.catalog.t("automatic")}].concat(composer.formats.map(f => ({
+      // A format that came back with an edited job is listed even before the
+      // link was inspected again, so it can be seen and taken out.
+      options: [{value: "", label: composer.catalog.t("automatic")}]
+        .concat(composer.formatId === "" || composer.formats.some(f => f.format_id === composer.formatId) ? []
+          : [{value: composer.formatId, label: composer.catalog.t("composer.formatKept").arg(composer.formatId)}])
+        .concat(composer.formats.map(f => ({
         value: f.format_id,
         label: [f.format_id, f.ext, f.resolution, f.note, f.video_only ? composer.catalog.t("video-only") : "",
-          f.size ? Commons.I18n.formatNumber(f.size / 1048576, 1) + " MiB" : ""].filter(Boolean).join("  ·  ")
+          f.size ? composer.catalog.t("downloads.sizeMiB").arg(Commons.I18n.formatNumber(f.size / 1048576, 1)) : ""].filter(Boolean).join("  ·  ")
       })))
       onChanged: function(value) {
         if (value && composer.options.audio_language) composer.changed("audio_language", undefined)

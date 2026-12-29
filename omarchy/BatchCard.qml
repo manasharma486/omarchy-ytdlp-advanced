@@ -102,8 +102,10 @@ Card {
   signal cancelled()
 
   onInputChanged: { result = null; previewed = ""; problem = ""; freeBytes = null; wantDisk = false; card.plan() }
-  onActiveChanged: card.plan()
-  onReadyChanged: card.plan()
+  // `wanted` settles after the handlers above have run (it also depends on the
+  // sign-in confirmation and on `hasInput`), so the preview follows it directly.
+  onWantedChanged: card.plan()
+  onWantDiskChanged: card.plan()
   onOptionsKeyChanged: { allowAuth = false; refused = ({}) }
   onSourceKeyChanged: { allowAuth = false; duplicates = false; refused = ({}) }
 

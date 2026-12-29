@@ -29,7 +29,16 @@ ColumnLayout {
   property var sites: ({})
   property bool loaded: false
   property string selectedHost: ""
+  // The site whose settings are on the composer's options now: the link's own
+  // (applyCurrent) or one picked with "Apply now" (applySite). "" when none.
   property string appliedHost: ""
+  // The link host that applyCurrent() last answered for. A site-list reply only
+  // applies again when this differs, so "Apply now" and a reset both stay as they are.
+  property string resolvedHost: ""
+  // Whether the panel still holds site settings; it drops them on Reset, on a
+  // preset and on loading a job's options.
+  property bool patchApplied: true
+  onPatchAppliedChanged: if (!patchApplied) appliedHost = ""
   // Result of the last site action, shown under the list.
   property string message: ""
   // Statistics.
@@ -77,6 +86,7 @@ ColumnLayout {
 
   function applyCurrent(fromLookup) {
     if (!fromLookup && hostname(link) !== selectedHost) return
+    resolvedHost = selectedHost
     if (selectedHost && hosts.includes(selectedHost)) {
       appliedHost = selectedHost
       applyOptions(Object.assign({}, sites[selectedHost]))
@@ -148,7 +158,9 @@ ColumnLayout {
       const changed = JSON.stringify(prefs.sites[prefs.selectedHost]) !== JSON.stringify(result.sites[prefs.selectedHost])
       prefs.sites = result.sites
       prefs.loaded = true
-      if (changed || prefs.appliedHost !== prefs.selectedHost) prefs.applyCurrent()
+      if (changed || prefs.resolvedHost !== prefs.selectedHost) prefs.applyCurrent()
+      // The site applied by hand was forgotten: back to what the link's own site says.
+      else if (prefs.appliedHost && !prefs.hosts.includes(prefs.appliedHost)) prefs.applyCurrent()
       if (request[0] === "set") prefs.message = prefs.trKey("saved").arg(request[1])
       if (request[0] === "forget") prefs.message = prefs.trKey("removed").arg(request[1])
     }

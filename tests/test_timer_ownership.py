@@ -58,6 +58,18 @@ class TimerOwnership(unittest.TestCase):
             self.assertEqual(call.args[0][:2], ["systemctl", "--user"])
             self.assertEqual(call.kwargs["timeout"], 20)
 
+    def test_status_reads_share_the_folder_and_changes_do_not(self):
+        import fcntl
+        holder = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_SH)
+        # A second status request made while the first is still running is answered.
+        self.assertEqual(extras.timer("status"), {"active": True, "installed": False, "status": "active"})
+        for action in ("install", "remove"):
+            with self.assertRaises(BlockingIOError):
+                extras.timer(action)
+        self.assertFalse(list(self.root.iterdir()))
+
     def test_linked_and_special_files(self):
         other = self.home / "file"
         other.write_text(self.units[self.last.name])

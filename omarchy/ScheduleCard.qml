@@ -57,8 +57,9 @@ Card {
 
   readonly property var locale: Qt.locale(Commons.I18n.formatLocale)
   readonly property bool startsNow: day === "now"
-  // Recordings whose length the options already fix take no "Stop after".
-  readonly property bool durationFixed: !!options?.live_from_start || !!options?.section
+  // Recordings whose length the options already fix take no "Stop after": a
+  // duration from Options stays in force when the card sends none.
+  readonly property bool durationFixed: !!options?.live_from_start || !!options?.section || !!options?.duration
   readonly property var time: parseTime(timeField.text)
   readonly property var startDate: {
     if (startsNow || !time) return null
@@ -211,9 +212,9 @@ Card {
     onTriggered: card.clock = new Date()
   }
 
-  icon: kind === "record" ? "\u{F044A}" : kind === "subscribe" ? "\u{F009A}" : "\u{F0954}"
-  title: kind === "record" ? catalog.t("schedule.titleRecord")
+  readonly property string heading: kind === "record" ? catalog.t("schedule.titleRecord")
     : kind === "subscribe" ? catalog.t("schedule.titleSubscribe") : catalog.t("schedule.titleSchedule")
+  Accessible.name: heading
 
   // A caption over one control.
   component Field: ColumnLayout {
@@ -242,6 +243,28 @@ Card {
     foreground: card.foreground
     onTextEdited: card.error = ""
     onAccepted: card.submit()
+  }
+
+  // Title row, drawn like the Batch and Spotify cards: a small outlined icon
+  // (the recording's ring in the urgent colour, as in the mock-up) and the title.
+  RowLayout {
+    Layout.fillWidth: true
+    spacing: Style.space(8)
+    Label {
+      Layout.fillWidth: false
+      Layout.preferredWidth: Style.space(18)
+      horizontalAlignment: Text.AlignHCenter
+      text: card.kind === "record" ? "\u{F0EC3}" : card.kind === "subscribe" ? "\u{F009C}" : "\u{F0150}"
+      color: card.kind === "record" ? Commons.Color.urgent : Commons.Color.accent
+      font.pixelSize: Style.font.body * 1.2
+      elide: Text.ElideNone
+    }
+    Label {
+      text: card.heading
+      color: card.foreground
+      font.pixelSize: Style.font.body
+      font.bold: true
+    }
   }
 
   GridLayout {
@@ -294,7 +317,7 @@ Card {
         enabled: !card.durationFixed
         opacity: enabled ? 1 : 0.45
         current: card.durationFixed ? "" : card.duration
-        options: [{value: "", label: card.catalog.t("schedule.untilEnd")}].concat(
+        options: [{value: "", label: card.catalog.t(card.durationFixed ? "schedule.fromOptions" : "schedule.untilEnd")}].concat(
           [["1800", "dur30m"], ["3600", "dur1h"], ["7200", "dur2h"], ["10800", "dur3h"], ["21600", "dur6h"],
            ["43200", "dur12h"], ["custom", "custom"]].map(o => ({value: o[0], label: card.catalog.t("schedule." + o[1])})))
         Accessible.name: parent.caption

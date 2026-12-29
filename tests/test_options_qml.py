@@ -143,7 +143,7 @@ class OptionsQml(unittest.TestCase):
 
     def test_sheet_interface(self):
         sheet = read("OptionsSheet")
-        for signal in ("closed()", "changed(string key, var value)", "presetNameEdited(string text)",
+        for signal in ("closed()", "changed(string key, var value)",
                        "presetChosen(string name)", "saveRequested(string name)",
                        "forgetRequested(string name)", "resetRequested()"):
             with self.subTest(signal=signal):

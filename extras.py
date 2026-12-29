@@ -139,6 +139,9 @@ def make_rule(args, opts, now):
                     archive=str(state() / f"archive-{rid}.txt"))
     elif args.action == "record":
         opts.update(live=True, playlist=False)
+        # A recording is one stream. Playlist choices of the current options do not apply.
+        for key in ("playlist_items", "playlist_reverse"):
+            opts.pop(key, None)
         opts.setdefault("wait_for_video", 60)
         if args.duration is not None:
             if not 1 <= args.duration <= 31536000:
@@ -382,8 +385,13 @@ WantedBy=timers.target
 
 
 @contextmanager
-def _unit_folder(root, create):
-    """Pin the configuration directory. Never traverse linked components."""
+def _unit_folder(root, create, shared=False):
+    """Pin the configuration directory. Never traverse linked components.
+
+    A change holds the folder alone and is refused while anything else holds it.
+    A read shares it with other reads and waits for a change to finish, so two
+    status requests made at the same moment both get an answer.
+    """
     if not root.is_absolute() or ".." in root.parts:
         raise ValueError("Use an absolute XDG_CONFIG_HOME without '..'")
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
@@ -405,7 +413,7 @@ def _unit_folder(root, create):
         info = os.fstat(current)
         if info.st_uid != os.geteuid() or info.st_mode & 0o022:
             raise ValueError("Expected a user-owned, private systemd unit directory")
-        fcntl.flock(current, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(current, fcntl.LOCK_SH if shared else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield current
     finally:
         os.close(current)
@@ -470,7 +478,7 @@ def timer(action):
                               stderr=subprocess.DEVNULL, text=True)
 
     name = UNIT + ".timer"
-    with _unit_folder(root, action == "install") as folder:
+    with _unit_folder(root, action == "install", action == "status") as folder:
         if folder is None:
             return {"active": False, "installed": False, "status": "unavailable"}
         units = {k: v.encode() for k, v in unit_files().items()}

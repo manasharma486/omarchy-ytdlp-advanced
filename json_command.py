@@ -13,7 +13,8 @@ from urllib.parse import urlsplit
 HELPERS = {"main.py", "preferences.py", "extras.py", "engine.py"}
 MAX_OUTPUT = 4 * 1024 * 1024
 MAX_CLIPBOARD = 65536
-MAX_LINKS = 200
+# One more than a batch accepts, so the panel can say that links were left out.
+MAX_LINKS = 501
 PASTE_TIMEOUT = 3
 DEADLINES = {
     ("main.py", "folders"): 5,

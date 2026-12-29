@@ -180,7 +180,7 @@ class ImportTests(TransferCase):
 
     def test_file_import_then_show_keeps_only_track_fields(self):
         done = self.load("Alpha", "Beta", "Alpha")
-        self.assertEqual((done["name"], done["count"], done["added"], done["kept"]), ("list", 3, 3, 0))
+        self.assertEqual((done["name"], done["count"], done["added"], done["kept"]), ("List", 3, 3, 0))
         rows = self.rows(done["session"])
         self.assertEqual([row["index"] for row in rows], [0, 1, 2])
         self.assertEqual(rows[0]["track"], {"title": "Alpha", "artists": ["Ann"], "duration_ms": 200000,
@@ -196,7 +196,11 @@ class ImportTests(TransferCase):
         self.assertEqual(sorted(status), ["event", "sessions", "ytmusicapi"])
         self.assertIsInstance(status["ytmusicapi"], bool)
         self.assertEqual([(s["id"], s["name"], s["count"], s["matched"]) for s in status["sessions"]],
-                         [(done["session"], "list", 3, 0)])
+                         [(done["session"], "List", 3, 0)])
+        # The panel asks without the saved playlists: none is read for that answer.
+        with mock.patch.object(transfer, "read_session", side_effect=AssertionError("read")):
+            self.assertEqual(self.done(action="status", sessions=False),
+                             {"event": "done", "ytmusicapi": status["ytmusicapi"]})
 
     def test_file_source_must_be_absolute_and_known_kind(self):
         self.assertIn("absolute", self.expect_error(action="import", own=True, source={"kind": "file", "value": "list.csv"}))

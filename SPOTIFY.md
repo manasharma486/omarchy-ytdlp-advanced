@@ -10,10 +10,16 @@ It works from a file. You export the playlist's track list as a CSV (with Export
 
 Paste a Spotify playlist or track link, or the path of a `.csv` file, into the link field. A Spotify link is not opened: it only brings up the **Spotify playlist** card, which leads through the export.
 
+Only a single playlist or track link, or a `.csv` path, brings up that card. The downloader refuses every other Spotify address: any `spotify.com` or `spotify.link` link and any `spotify:` URI, including album, artist and episode links and Spotify links inside a batch or a schedule. Such a link is reported as an error and nothing is queued or requested.
+
 1. **Open Exportify** opens https://exportify.app/ in your browser and the panel starts watching your download folder. **I already have the file** skips this and shows the exports that are already there.
 2. In Exportify, sign in through Spotify there, then click **Export** beside your playlist. The browser saves a CSV to your download folder. If you used **Export All**, extract the ZIP first.
-3. The panel shows the file it found, with its track count and age. Other exports of the last 30 days are offered under **Also found**, and **Pick another file…** takes any path. Nothing is imported until you press **Use this file**.
-4. The tracks are matched on YouTube Music. You then see how many matched, how many need review and how many were not found, choose the audio format and folder, and press **Download n tracks**. Tracks are saved as audio in a folder named after the playlist inside the chosen folder. **Review** opens the remaining tracks so you can pick a candidate, paste a link or skip them.
+3. The panel shows the file it found, with its track count and age. Other exports of the last 30 days are offered under **Also found**, and **Pick another file…** takes any path. Nothing is imported until you press **Use this file**. The card says above that button that matching sends each track's title and artist to YouTube Music; pressing it starts the import and that search.
+4. The tracks are matched on YouTube Music. You then see how many matched, how many need review and how many were not found, choose the audio format and folder, and press **Download n tracks**. A track that repeats in the playlist is downloaded once, so that number can be smaller than the number of matched rows. Tracks are saved as audio in a folder named after the playlist inside the chosen folder. A CSV carries no playlist name, so the playlist is called after the file: `evening_mix.csv` becomes "Evening mix". **Review** opens the remaining tracks so you can pick a candidate, paste a link, clear your own choice or skip them.
+
+If YouTube Music cannot be reached, the panel says so and counts those tracks as **not searched**, not as not found. **Search YouTube Music** on the card, or **Search again** on the review page, searches them again.
+
+**Earlier imports…** on the card lists the newest saved playlists. Choosing one shows it as it was saved, without reading the file again and without searching. The icon beside a track's status on the review page opens that track on open.spotify.com in your browser when you click it; the plugin itself sends nothing there. On the review page, **Export list…** writes the match list as CSV, JSON or links to a new file whose path you type; see *Export*.
 
 Only confidently matched tracks, and the ones you chose yourself, are queued. They are handed to the download queue through `toolbox.py` with your current download options. If those options use a browser sign-in, a cookies file, a proxy, a referer or custom headers, nothing is queued until you confirm it. **Cancel** stops the import, the search or the queueing.
 
@@ -27,10 +33,10 @@ Import only playlists that you created or own. Every import request must carry `
 
 What the plugin reads to find the export, and when:
 
-- Only the top level of your download folder, the one `xdg-user-dir DOWNLOAD` names (`XDG_DOWNLOAD_DIR` in `~/.config/user-dirs.dirs`, else `~/Downloads`), and of up to four more folders. The panel adds the folder of a file you picked by hand, so it is looked at next time too. Subfolders are not entered.
+- Only the top level of your download folder, the one `xdg-user-dir DOWNLOAD` names (`XDG_DOWNLOAD_DIR` in `~/.config/user-dirs.dirs`, else `~/Downloads`), and of up to four more folders. The panel remembers the folder of a file you picked by hand, so it is looked at next time too: the four most recently used folders are kept, and one that no longer exists is forgotten. Subfolders are not entered.
 - Only regular files whose name ends in `.csv` and that are at most 8 MiB. Symbolic links, hidden files and anything else are skipped. In each folder, the 50 most recently modified are examined, newest first.
 - Of each examined file, only the first 64 KiB, to see whether the header row names a title column and a Spotify ID column such as `Track Name` and `Track URI`. Other CSV files are closed at that point. A file with such a header is read in full to count its tracks, and is listed only if at least one row carries a Spotify track ID. One listing reads at most 32 MiB in full per folder; recognised files beyond that are left out.
-- The five newest exports over all folders are listed. While the panel watches for a new export it asks only for files modified since you clicked **Open Exportify**. Watching runs only while the card is open and ends when you stop it or close the card.
+- The five newest exports over all folders are listed. Each listing asks for files modified in the last 30 days; while the panel watches, only files modified after you clicked **Open Exportify** are treated as the new export. Watching runs only while the card is open and ends after ten minutes, when you stop it or when you close the card.
 - Nothing is uploaded and nothing is contacted for the listing. File names, modification times and track counts are shown in the panel and not stored. A file is imported, and its track list saved as described under *Stored data and privacy*, only after **Use this file**.
 
 ## Your own CSV or JSON
@@ -91,7 +97,7 @@ printf '%s' '{"action":"export","session":"0123456789abcdef","format":"links","d
 
 | Action | Request fields | Events |
 |---|---|---|
-| `status` | none | `done` with `ytmusicapi` (whether the search package is installed) and `sessions` with `id`, `name`, `count`, `matched`, `updated` |
+| `status` | optional `sessions` | `done` with `ytmusicapi` (whether the search package is installed) and `sessions` with `id`, `name`, `count`, `matched`, `updated`; with `"sessions": false` the saved playlists are not read and `sessions` is left out |
 | `import` | `own`, `source` with `kind` `file` and `value` as an absolute path | `done` with `session`, `name`, `count`, `added`, `kept` |
 | `show` | `session` | `done` with `session`, `name`, `rows` of `index`, `track`, `match` |
 | `match` | `session`, `network`, optional `retry` | `match` with `index`, `match` for each result; `progress` with `done`, `total`; `done` with `matched`, `uncertain`, `missing`, `errors` |
@@ -120,4 +126,4 @@ A track is stored as `title`, `artists`, `duration_ms` and `spotify_id`; anythin
 
 ## Saved session limits
 
-Each session can hold up to 10,000 tracks and 64 MiB of JSON. An oversized update leaves the previous checkpoint intact. The panel no longer lists saved sessions or exports a match list (the `sessions` and `export` actions below still do); it receives track details in batches of at most 100 rows.
+Each session can hold up to 10,000 tracks and 64 MiB of JSON. An oversized update leaves the previous checkpoint intact. `status` lists the 200 most recently saved sessions and reads each of them to count its matches, so the panel asks for `status` with `"sessions": false` when it only needs to know whether the search is installed, and for the list only after **Earlier imports…**, of which it shows the six newest. The panel receives track details in batches of at most 100 rows.

@@ -162,7 +162,7 @@ class Card(unittest.TestCase):
         self.assertIn("if (networkShown && networkField.text.trim()) fields.network", submit)
         self.assertIn("controller.create(kind, link, options, fields)", submit)
         # A recording whose length the options fix sends no duration (as before the redesign).
-        self.assertIn("readonly property bool durationFixed: !!options?.live_from_start || !!options?.section",
+        self.assertIn("readonly property bool durationFixed: !!options?.live_from_start || !!options?.section || !!options?.duration",
                       self.source)
         self.assertIn("if (!durationFixed && duration !== \"\")", record)
 

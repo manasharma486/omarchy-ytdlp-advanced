@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -105,16 +106,22 @@ class RecoveryHandoff(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual((Path(second) / "saved.part").read_text(), "resume me")
 
-    def test_committed_before_ack_reuses_folder_without_early_download(self):
+    def test_committed_before_ack_drops_unused_folder_without_early_download(self):
         interrupted = self.worker("import os\njobs.Download.acknowledge_setup = lambda self: os._exit(77)",
                                   expected=77)
         identity = interrupted["scratch_identity"]["native"]
         folder = jobs._scratch_path(interrupted, "native", identity)
-        self.assertTrue(folder.is_dir())
+        # The launcher never heard back. Nothing was written, so it takes its folder back.
+        deadline = time.monotonic() + 5
+        while folder.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertFalse(folder.exists())
         self.assertEqual(self.worker()["status"], "failed")
         self.assertFalse((self.home / "calls").exists())
         self.assertEqual(self.retry()["status"], "completed")
-        self.assertEqual((self.home / "calls").read_text().splitlines(), [str(folder)])
+        actual, = (self.home / "calls").read_text().splitlines()
+        self.assertNotEqual(actual, str(folder))
+        self.assertEqual(list((self.home / "downloads").iterdir()), [])
 
     def test_transient_rollback_requires_another_commit_before_exec(self):
         result = self.worker("""

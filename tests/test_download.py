@@ -46,6 +46,22 @@ class DownloadOptions(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 build_args(value, {})
 
+    def test_spotify_sources_never_become_downloader_arguments(self):
+        for url in ("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+                    "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=1",
+                    "https://open.spotify.com/album/1", "https://open.spotify.com/intl-de/artist/1",
+                    "http://OPEN.Spotify.com./episode/1", "https://spotify.link/abc", "https://spotify.com/x",
+                    "https://podcasters.spotify.com/pod/show/x", "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+                    " Spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"):
+            for build in (build_args, inspect_args):
+                with self.subTest(url=url, build=build.__name__):
+                    with self.assertRaisesRegex(ValueError, "Spotify links cannot be downloaded.*Exportify"):
+                        build(url, {"mode": "audio"})
+        # Only the host decides. A mention elsewhere in a link is no reason to refuse it.
+        for url in ("https://example.org/open.spotify.com/track/1", "https://notspotify.com/a",
+                    "https://example.org/?from=https://open.spotify.com/track/1"):
+            self.assertEqual(build_args(url, {})[-1], url)
+
     def test_invalid_options(self):
         for options in [
             {"mode": "shell"}, {"quality": 50000}, {"fps": "3.5"}, {"fragments": 17},

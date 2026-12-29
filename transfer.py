@@ -282,6 +282,10 @@ def recent_sessions(cancelled):
 
 
 def status(request, emit, cancelled):
+    """Whether the search package is there and the saved playlists, newest first. "sessions": false
+    leaves the playlists out: listing them reads every saved file in full."""
+    if request.get("sessions") is False:
+        return {"ytmusicapi": bool(ytmusic.available())}
     sessions = []
     for _, path in heapq.nlargest(STATUS_LIMIT, recent_sessions(cancelled)):
         if cancelled():

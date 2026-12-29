@@ -176,8 +176,10 @@ class Files(Base):
         for name in ("spotify_api_items1.json", "spotify_api_tracks1.json"):
             raw = spotify.read_file(self.copy(name, "raw.json"))
             self.assertEqual([t["title"] for t in raw["tracks"]], ["Paper Lanterns", "Glass Orchard"])
-            self.assertEqual(raw["name"], "raw")
+            self.assertEqual(raw["name"], "Raw")
             self.assertMinimal(raw)
+        # A file without a name of its own is called after the file, as a title.
+        self.assertEqual(spotify.read_file(self.copy("spotify_api_items1.json", "evening_mix.json"))["name"], "Evening mix")
         path = Path(self.tmp.name) / "list"
         path.write_text('\ufeff [{"title": "Bare"}]', encoding="utf-8")
         self.assertEqual(spotify.read_file(path)["tracks"],

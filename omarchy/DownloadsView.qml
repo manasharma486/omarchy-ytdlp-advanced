@@ -8,7 +8,8 @@ import qs.Ui
 // The one list under the composer, in three sections:
 //
 //   Downloading · n   running, queued and paused jobs      → JobRow
-//   Scheduled · n     the rules of the Schedules controller → RuleRow (below); hidden without rules
+//   Scheduled · n     the rules of the Schedules controller → RuleRow (below); hidden without rules,
+//                     unless the background timer is still installed (it can then be removed here)
 //   Earlier           finished, failed and cancelled jobs   → JobRow; search, paging, "Clear history…"
 //
 // The panel owns both listings, the rules and every command. This view shows
@@ -62,6 +63,8 @@ ColumnLayout {
   // "" | "queue" | "history": the confirmation card that is showing.
   property string confirming: ""
   readonly property bool menuOpen: earlierMenu.opened || scheduledMenu.opened
+  // The timer outlived its rules: the section stays so it can be removed.
+  readonly property bool timerLeft: rules.length === 0 && timerInstalled
 
   signal pageRequested(int offset)
   signal queuePageRequested(int offset)
@@ -343,7 +346,7 @@ ColumnLayout {
 
   // ── Scheduled ────────────────────────────────────────────────────────────
   Heading {
-    visible: pane.rules.length > 0
+    visible: pane.rules.length > 0 || pane.timerLeft
     title: pane.catalog.t("downloads.scheduledCount").arg(Commons.I18n.formatNumber(pane.rules.length))
     IconAction {
       iconText: "\u{F01D9}"
@@ -379,6 +382,23 @@ ColumnLayout {
       maximumLineCount: 3
     }
     Action { text: pane.catalog.t("downloads.timerEnable"); onClicked: pane.timerEnableRequested() }
+  }
+  RowLayout {
+    visible: pane.timerLeft
+    Layout.fillWidth: true
+    spacing: Style.space(6)
+    Label {
+      text: pane.catalog.t("downloads.timerIdle")
+      color: pane.foreground
+      muted: true
+      wrapMode: Text.Wrap
+      maximumLineCount: 3
+    }
+    Action {
+      destructive: true
+      text: pane.catalog.t("downloads.timerRemove")
+      onClicked: pane.timerAction("remove")
+    }
   }
   Repeater {
     model: pane.rules

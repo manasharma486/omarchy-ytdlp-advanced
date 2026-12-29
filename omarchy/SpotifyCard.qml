@@ -28,8 +28,10 @@ import qs.Ui
 //
 // The composer disables its Download button while this card shows; every action
 // is in the card. Nothing is imported until "Use this file" is pressed: that
-// click is the user's word that the playlist is theirs. After flow.queued(...)
-// the panel clears the field (the card goes away) and shows the notice.
+// click is the user's word that the playlist is theirs, and the line above the
+// button says that matching sends the track names to YouTube Music. After
+// flow.queued(...) the panel clears the field (the card goes away) and shows
+// the notice.
 Card {
   id: card
 
@@ -54,8 +56,9 @@ Card {
   readonly property bool gated: !!flow?.needsAuthConfirm && !flow.authConfirmed
   property bool picking: false
   property bool editingDest: false
+  property bool earlier: false   // the earlier imports were asked for
 
-  onPhaseChanged: { picking = false; editingDest = false }
+  onPhaseChanged: { picking = false; editingDest = false; earlier = false }
   // The flow lists and watches only while this card is on screen.
   onVisibleChanged: if (flow) flow.present(visible)
   Component.onCompleted: if (flow) flow.present(visible)
@@ -75,6 +78,14 @@ Card {
     if (age < 7200) return card.catalog.t("spotify.savedMinutes").arg(tracks).arg(count(Math.floor(age / 60)))
     if (age < 172800) return card.catalog.t("spotify.savedHours").arg(tracks).arg(count(Math.floor(age / 3600)))
     return card.catalog.t("spotify.savedDays").arg(tracks).arg(count(Math.floor(age / 86400)))
+  }
+  // Fills %1, %2… in one pass, so a "%1" inside a file or playlist name stays as it is.
+  function fill(template, values) {
+    return String(template).replace(/%([1-9])/g, (whole, digit) => Number(digit) <= values.length ? String(values[Number(digit) - 1]) : whole)
+  }
+  function shorten(name) {
+    const text = String(name || "")
+    return text.length > 40 ? text.slice(0, 38) + "…" : text
   }
   function picked(path) {
     const text = String(path || "").trim()
@@ -244,13 +255,43 @@ Card {
         delegate: Action {
           id: other
           required property var modelData
-          text: card.catalog.t("spotify.alsoRow").arg(other.modelData.name.length > 40
-            ? other.modelData.name.slice(0, 38) + "…" : other.modelData.name).arg(card.count(other.modelData.tracks))
+          text: card.fill(card.catalog.t("spotify.alsoRow"), [card.shorten(other.modelData.name), card.count(other.modelData.tracks)])
           tooltipText: card.tilde(other.modelData.path)
           enabled: !card.flow.working
           onClicked: card.flow.selectFile(other.modelData.path)
         }
       }
+    }
+    // Earlier imports, listed only after the user asked for them; one opens as it was saved.
+    Flow {
+      visible: card.earlier && card.flow.sessions.length > 0
+      Layout.fillWidth: true
+      spacing: Style.space(4)
+      Label {
+        width: implicitWidth
+        height: Style.spacing.controlHeight
+        verticalAlignment: Text.AlignVCenter
+        text: card.catalog.t("spotify.earlierFound")
+        color: card.foreground
+        muted: true
+        elide: Text.ElideNone
+      }
+      Repeater {
+        model: card.earlier ? card.flow.sessions : []
+        delegate: Action {
+          id: saved
+          required property var modelData
+          text: card.fill(card.catalog.t("spotify.alsoRow"), [card.shorten(saved.modelData.name), card.count(saved.modelData.count)])
+          enabled: !card.flow.working
+          onClicked: card.flow.openSession(saved.modelData.id)
+        }
+      }
+    }
+    Label {
+      visible: card.earlier && card.flow.sessions.length === 0 && !card.flow.busy
+      text: card.catalog.t("spotify.noEarlier")
+      color: card.foreground
+      muted: true
     }
     ColumnLayout {
       visible: card.picking || (card.chosenPath === "" && !card.flow.watching)
@@ -272,6 +313,14 @@ Card {
       visible: !card.flow.searchAvailable
       text: card.catalog.t("spotify.searchMissing")
       color: card.foreground
+      wrapMode: Text.Wrap
+    }
+    // What the click on "Use this file" starts, said before it.
+    Label {
+      visible: card.flow.searchAvailable
+      text: card.catalog.t("spotify.networkHint")
+      color: card.foreground
+      muted: true
       wrapMode: Text.Wrap
     }
     RowLayout {
@@ -303,6 +352,15 @@ Card {
         visible: card.flow.watching && card.chosenPath === ""
         text: card.catalog.t("spotify.exportifyStop")
         onClicked: card.flow.stopWatching()
+      }
+      Action {
+        visible: !card.earlier
+        enabled: !card.flow.working
+        text: card.catalog.t("spotify.earlier")
+        onClicked: {
+          card.earlier = true
+          card.flow.listSessions()
+        }
       }
       Item { Layout.fillWidth: true }
       Action { text: card.catalog.t("spotify.cancel"); onClicked: card.cancelled() }
@@ -384,7 +442,8 @@ Card {
       Label {
         Layout.fillWidth: false
         visible: card.flow.reviewCount > 0
-        text: card.catalog.t("spotify.needReview").arg(card.count(card.flow.reviewCount))
+        text: card.flow.reviewCount === 1 ? card.catalog.t("spotify.needReviewOne")
+          : card.catalog.t("spotify.needReview").arg(card.count(card.flow.reviewCount))
         color: Commons.Color.warning
       }
       Label {
@@ -393,7 +452,29 @@ Card {
         text: card.catalog.t("spotify.notFound").arg(card.count(card.flow.missingCount))
         color: Commons.Color.urgent
       }
+      Label {
+        Layout.fillWidth: false
+        visible: card.flow.unsearchedCount > 0
+        text: card.catalog.t("spotify.notSearched").arg(card.count(card.flow.unsearchedCount))
+        color: card.foreground
+        muted: true
+      }
       Item { Layout.fillWidth: true }
+      // Tracks whose search failed or was never made: search them, on this click only.
+      Action {
+        visible: card.flow.unsearchedCount > 0 && card.flow.searchAvailable && !card.flow.matching
+        enabled: !card.flow.working
+        text: card.catalog.t("spotify.searchNow")
+        onClicked: card.flow.retryMissing()
+      }
+    }
+    Label {
+      visible: card.flow.matching
+      color: card.foreground
+      muted: true
+      text: card.flow.matchTotal > 0
+        ? card.catalog.t("spotify.matching").arg(card.count(card.flow.matchDone)).arg(card.count(card.flow.matchTotal))
+        : card.catalog.t("spotify.stepMatching")
     }
     RowLayout {
       Layout.fillWidth: true
@@ -457,9 +538,9 @@ Card {
       spacing: Style.space(6)
       Action {
         primary: true
-        enabled: card.ready && !card.gated && !card.flow.working && card.flow.matchedCount > 0
-        text: card.flow.matchedCount === 1 ? card.catalog.t("spotify.downloadOne")
-          : card.catalog.t("spotify.download").arg(card.count(card.flow.matchedCount))
+        enabled: card.ready && !card.gated && !card.flow.working && card.flow.downloadCount > 0
+        text: card.flow.downloadCount === 1 ? card.catalog.t("spotify.downloadOne")
+          : card.catalog.t("spotify.download").arg(card.count(card.flow.downloadCount))
         onClicked: card.flow.confirm()
       }
       Action {

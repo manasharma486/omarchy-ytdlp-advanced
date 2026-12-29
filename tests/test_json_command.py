@@ -82,10 +82,11 @@ class PasteTests(unittest.TestCase):
         self.assertEqual(self.paste("\n".join(good).encode("utf-16")), b"")
 
     def test_link_count_and_clipboard_size_are_bounded(self):
-        links = [f"https://example.invalid/v/{i}" for i in range(500)]
-        self.assertEqual(self.paste("\n".join(links[:200])).decode().split("\n"), links[:200])
+        # A batch takes 500 links. One more comes back so the panel can say that some were left out.
+        links = [f"https://example.invalid/v/{i}" for i in range(900)]
+        self.assertEqual(self.paste("\n".join(links[:500])).decode().split("\n"), links[:500])
         result = self.paste("\n".join(links))
-        self.assertEqual(result.decode().split("\n"), links[:200])
+        self.assertEqual(result.decode().split("\n"), links[:501])
         self.assertLess(len(result), json_command.MAX_CLIPBOARD)
         # An entry past the cap is still validated.
         self.assertEqual(self.paste("\n".join(links + ["https://name:secret@example.invalid/"])), b"")
@@ -162,7 +163,8 @@ class JsonCommandTests(unittest.TestCase):
         const assert = require("node:assert/strict");
         let running=false, active=false, pending=[], rejected=0, request=[], command=[];
         const script="main.py", Qt={resolvedUrl: path => path};
-        function failure(message) { rejected++; }
+        const said=[], strings={t: key => key};
+        function failure(message) { rejected++; said.push(message); }
         """
         checks = """
         run(["x".repeat(32769)]);
@@ -174,6 +176,8 @@ class JsonCommandTests(unittest.TestCase):
         assert.equal(command[3], "../json_command.py");
         assert.equal(pending.length, 16);
         assert.equal(rejected, 3);
+        // Refusals are catalog sentences, never literal text.
+        assert.deepEqual(said, ["requestTooLarge", "requestTooLarge", "requestBusy"]);
         running=false;
         advance();
         running=false;
