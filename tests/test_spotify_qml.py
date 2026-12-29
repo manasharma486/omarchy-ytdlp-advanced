@@ -29,6 +29,20 @@ def code(source):
     return re.sub(r"//[^\n]*", "", source)
 
 
+def block(source, start):
+    """Return the brace-delimited block beginning at the first '{' at or after start."""
+    opening = source.index("{", start)
+    depth = 0
+    for pos, char in enumerate(source[opening:], start=opening):
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[opening:pos + 1]
+    raise AssertionError("unbalanced block")
+
+
 class SpotifyQml(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -77,14 +91,39 @@ class SpotifyQml(unittest.TestCase):
                     self.assertTrue(key.startswith("spotify."))
                     self.assertIsInstance(value, str)
 
-    def test_nothing_retrieves_or_queues_recordings(self):
-        for word in ("main.py", "toolbox.py", "jobs", "enqueue", '"add"', "yt-dlp", "ytdlp", "yt_dlp",
+    def test_only_expected_helpers_and_actions(self):
+        for word in ("main.py", "jobs", '"add"', "yt-dlp", "ytdlp", "yt_dlp",
                      "download.py", "batch.py", "FolderField", "submitted"):
             with self.subTest(word=word):
                 self.assertNotIn(word, self.source)
-        self.assertEqual(re.findall(r"[\w.]+\.py\b", self.source), ["transfer.py"])
-        actions = set(re.findall(r'\baction: "(\w+)"', self.source))
-        self.assertEqual(actions, {"status", "import", "show", "match", "select", "export"})
+        for word in ("install", "plan", "doctor", "disk"):
+            with self.subTest(action=word):
+                self.assertNotRegex(self.source, rf"\b{word}\b")
+        self.assertEqual(set(re.findall(r"[\w.]+\.py\b", self.source)), {"transfer.py", "toolbox.py"})
+        commands = re.findall(r'Qt\.resolvedUrl\("\.\./([^"]+)"\)', self.source)
+        self.assertEqual(commands, ["transfer.py", "toolbox.py"])
+
+        transfer_actions = set(re.findall(r'\b(?:send|queue)\(\{\s*action:\s*"(\w+)"', self.source))
+        self.assertEqual(transfer_actions, {"status", "import", "show", "match", "select", "export"})
+        queue_ops = set(re.findall(r'\bqueuer\.operation\s*=\s*"(\w+)"', self.source))
+        queue_payload_actions = set(re.findall(r'const payload = \{\s*action:\s*"(\w+)"', self.source))
+        self.assertEqual(queue_ops, {"preview", "enqueue"})
+        self.assertEqual(queue_payload_actions, {"preview", "enqueue"})
+        all_actions = set(re.findall(r'\baction:\s*"(\w+)"', self.source))
+        self.assertEqual(all_actions, transfer_actions | queue_ops)
+
+        # Auth-sensitive queue options are never enabled automatically.
+        self.assertNotRegex(self.source, r"\ballowAuth:\s*true\b")
+        calls = re.findall(r"\bbeginQueue\(((?:[^()]|\([^()]*\))*)\)", self.source)
+        self.assertEqual(len(calls), 5)  # 1 definition + 4 call sites
+        allow_calls = [call for call in calls if call.strip().endswith(", true")]
+        self.assertEqual(allow_calls, ["root.pendingAuthUrls.slice(), true"])
+        self.assertEqual(len([call for call in calls if call.strip().endswith(", false")]), 3)
+        self.assertRegex(
+            self.source,
+            r'text: root\.catalog\.t\("spotify\.confirmQueue"\)\.arg\(root\.pendingAuthUrls\.length\)\s*'
+            r'onClicked: root\.beginQueue\(root\.pendingAuthUrls\.slice\(\), true\)',
+        )
 
     def test_brackets_balance(self):
         pairs = {")": "(", "]": "[", "}": "{"}
@@ -117,16 +156,33 @@ class SpotifyQml(unittest.TestCase):
         self.assertEqual(source.count("client_secret"), 1)
         self.assertIn("next.credentials = {client_id: clientId.text.trim(), client_secret: clientSecret.text}", source)
         # The request leaves through stdin only and is dropped once written.
-        self.assertIn('onStarted: { write(payload); payload = ""; stdinEnabled = false }', source)
-        command = re.search(r"command: \[[^\n]*\]", source).group(0)
-        self.assertNotIn("payload", command)
-        self.assertNotIn("client", command)
+        self.assertEqual(source.count('onStarted: { write(payload); payload = ""; stdinEnabled = false }'), 2)
+        commands = re.findall(r"command: \[[^\n]*\]", source)
+        self.assertEqual(len(commands), 2)
+        for command in commands:
+            self.assertNotIn("payload", command)
+            self.assertNotIn("client", command)
 
     def test_network_and_ownership_are_opt_in(self):
         self.assertIn("property bool own: false", self.source)
-        self.assertIn("property bool network: false", self.source)
         self.assertIn("own: root.own", self.source)
         self.assertRegex(self.source, r"enabled: !root\.busy && root\.own && ")
+        self.assertIn("text: root.catalog.t(\"spotify.own\")", self.source)
+        self.assertIn("onClicked: root.own = !root.own", self.source)
+        self.assertIn("property bool network: true", self.source)
+        self.assertIn("onClicked: root.network = !root.network", self.source)
+        self.assertIn("own: root.own, network: root.fromFile ? root.network : true", self.source)
+        # Signed-in or custom network options require explicit confirmation before queueing.
+        signed_in = re.search(r"readonly property bool signedInOptions:[^\n]*\n[^\n]*", self.source)
+        self.assertIsNotNone(signed_in)
+        for field in ("browser", "cookies_file", "proxy", "referer", "headers"):
+            with self.subTest(field=field):
+                self.assertIn(field, signed_in.group(0))
+        self.assertRegex(
+            self.source,
+            r"if \(root\.signedInOptions && !allowAuth\) \{\s*pendingAuthUrls = clean[\s\S]*?return\s*\}",
+        )
+        self.assertIn("visible: root.pendingAuthUrls.length > 0", self.source)
 
     def test_only_expected_links_open(self):
         opened = re.findall(r"Qt\.openUrlExternally\(([^\n]*)\)", self.source)
@@ -141,6 +197,72 @@ class SpotifyQml(unittest.TestCase):
         self.assertEqual(self.source.count("clip: true"), 2)
         self.assertEqual(len(re.findall(r"Layout\.preferredHeight: Math\.min\(contentHeight, ", self.source)), 2)
         self.assertNotRegex(self.source, r"\bText\s*\{")
+
+
+class SpotifyIntegrationQml(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tools = (ROOT / "omarchy" / "Tools.qml").read_text()
+        cls.panel = (ROOT / "omarchy" / "Panel.qml").read_text()
+        cls.catalogs = {
+            language: json.loads((CATALOGS / f"{language}.json").read_text())
+            for language in LANGUAGES
+        }
+
+    def test_tools_bridges_spotify_component(self):
+        self.assertIn("signal spotifyQueued(int added, int skipped, int reviewCount)", self.tools)
+        self.assertIn("signal spotifyReviewNeeded(string sessionName, int queuedCount, int reviewCount)", self.tools)
+        self.assertIn('function startSpotify(url) { page = "spotify"; spotifyPane.startFromUrl(url) }', self.tools)
+        self.assertIn('function openSpotifyReview() { page = "spotify"; spotifyPane.showReview() }', self.tools)
+        match = re.search(r"\bSpotify\s*\{", self.tools)
+        self.assertIsNotNone(match)
+        text = block(self.tools, match.start())
+        self.assertIn("id: spotifyPane", text)
+        self.assertIn("options: root.options", text)
+        self.assertIn("root.submitted()", text)
+        self.assertIn("root.spotifyQueued(added, skipped, reviewCount)", text)
+        self.assertIn("root.spotifyReviewNeeded(sessionName, queuedCount, reviewCount)", text)
+
+    def test_panel_routes_spotify_urls_and_translates_banner(self):
+        self.assertRegex(self.panel, r"function isSpotifyUrl\(url\)\s*\{")
+        self.assertIn("open\\.spotify\\.com", self.panel)
+        self.assertIn("spotify:(?:track|playlist):[0-9A-Za-z]{22}", self.panel)
+        self.assertRegex(
+            self.panel,
+            r"enabled: !!root\.link && root\.ready && !inspection\.running && !root\.isSpotifyUrl\(root\.link\)",
+        )
+        match = re.search(r"function submit\(inspect\)\s*\{", self.panel)
+        self.assertIsNotNone(match)
+        body = block(self.panel, match.start())
+        self.assertIn("if (isSpotifyUrl(link))", body)
+        self.assertIn("if (inspect || !link || !ready) return", body)
+        self.assertIn("toolsPane.startSpotify(target)", body)
+        self.assertLess(body.index("toolsPane.startSpotify(target)"), body.index('invoke(["add"'))
+        self.assertIn("root.isSpotifyUrl(link)", block(self.panel, self.panel.index("id: clipboard")))
+        self.assertIn("id: toolsPane", self.panel)
+        self.assertIn("onSpotifyQueued:", self.panel)
+        self.assertIn("onSpotifyReviewNeeded:", self.panel)
+
+        expected = {
+            "spotifyBannerQueued": 1,
+            "spotifyBannerReview": 2,
+            "spotifyReview": 0,
+        }
+        for key, wanted in expected.items():
+            matches = list(re.finditer(
+                re.escape(f'strings.t("{key}")') + r"((?:\s*\.arg\((?:[^()]|\([^()]*\))*\))*)",
+                self.panel,
+            ))
+            self.assertTrue(matches, f"missing literal lookup for {key}")
+            for match in matches:
+                self.assertEqual(match.group(1).count(".arg("), wanted, key)
+            english_placeholders = PLACEHOLDER.findall(self.catalogs["en"][key])
+            self.assertEqual(len(set(english_placeholders)), wanted, key)
+            for language, catalog in self.catalogs.items():
+                with self.subTest(language=language, key=key):
+                    self.assertIn(key, catalog)
+                    self.assertTrue(catalog[key].strip())
+                    self.assertCountEqual(PLACEHOLDER.findall(catalog[key]), english_placeholders)
 
 
 if __name__ == "__main__":

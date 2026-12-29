@@ -13,6 +13,8 @@ ColumnLayout {
   required property var options
   signal submitted()
   signal failure(string message)
+  signal spotifyQueued(int added, int skipped, int reviewCount)
+  signal spotifyReviewNeeded(string sessionName, int queuedCount, int reviewCount)
   spacing: Style.space(8)
 
   property string page: "batch"
@@ -37,6 +39,8 @@ ColumnLayout {
   onOptionsChanged: allowAuth = false
   onFromFileChanged: allowAuth = false
   function trKey(key) { return catalog.t("tools." + key) }
+  function startSpotify(url) { page = "spotify"; spotifyPane.startFromUrl(url) }
+  function openSpotifyReview() { page = "spotify"; spotifyPane.showReview() }
   function amount(n) { return Commons.I18n.formatNumber(n / 1073741824, 1) }
   function run(action, packageName) {
     if (busy) return
@@ -113,11 +117,18 @@ ColumnLayout {
   }
   Label { visible: root.busy; text: root.trKey("busy") }
   Spotify {
+    id: spotifyPane
     Layout.fillWidth: true
     visible: root.visible && root.page === "spotify"
     catalog: root.catalog
     folder: root.options.dest || ""
+    options: root.options
     onFailure: message => root.failure(message)
+    onQueued: (added, skipped, reviewCount) => {
+      root.submitted()
+      root.spotifyQueued(added, skipped, reviewCount)
+    }
+    onReviewNeeded: (sessionName, queuedCount, reviewCount) => root.spotifyReviewNeeded(sessionName, queuedCount, reviewCount)
   }
   Archive {
     Layout.fillWidth: true

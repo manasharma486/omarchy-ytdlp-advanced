@@ -51,6 +51,8 @@ Ui.Panel {
   readonly property var jobs: snapshot.section === section && snapshot.query === query && snapshot.offset === pageOffset
     ? snapshot.items : []
   property string failure: ""
+  property string spotifyNotice: ""
+  property bool spotifyHasReview: false
   property string page: "queue"
   property int concurrency: 2
   property var samples: []
@@ -123,7 +125,27 @@ Ui.Panel {
     actions.run(args)
   }
 
+  function isSpotifyUrl(url) {
+    const value = String(url || "").trim()
+    if (!value || /\s/.test(value)) return false
+    return /^https:\/\/open\.spotify\.com\/(?:intl-[a-z]{2}(?:-[a-z]{2})?\/)?(?:track|playlist)\/[0-9A-Za-z]{22}(?:[/?#]|$)/i.test(value)
+      || /^spotify:(?:track|playlist):[0-9A-Za-z]{22}$/i.test(value)
+  }
+
   function submit(inspect) {
+    if (isSpotifyUrl(link)) {
+      if (inspect || !link || !ready) return
+      folder.commit()
+      failure = ""
+      spotifyNotice = ""
+      spotifyHasReview = false
+      const target = link
+      monitor.ignore(target)
+      urlField.clear()
+      root.page = "tools"
+      toolsPane.startSpotify(target)
+      return
+    }
     if (inspect ? (!link || !ready || inspection.running) : (!canSubmit || actions.running)) return
     folder.commit()
     failure = ""
@@ -304,7 +326,7 @@ Ui.Panel {
       waitForEnd: true
       onStreamFinished: {
         const link = text.trim()
-        if (link.length <= 8192 && /^https?:\/\/\S+$/i.test(link)) urlField.text = link
+        if (link.length <= 8192 && (/^https?:\/\/\S+$/i.test(link) || root.isSpotifyUrl(link))) urlField.text = link
         else root.failure = strings.t("noLink")
       }
     }
@@ -367,6 +389,22 @@ Ui.Panel {
         Label { text: root.failure; wrapMode: Text.Wrap; maximumLineCount: 5 }
         Action { text: "×"; tooltipText: strings.t("dismiss"); onClicked: root.failure = "" }
       }
+      RowLayout {
+        visible: root.spotifyNotice !== ""
+        Layout.fillWidth: true
+        Label { text: root.spotifyNotice; wrapMode: Text.Wrap; maximumLineCount: 3 }
+        Action {
+          visible: root.spotifyHasReview
+          text: strings.t("spotifyReview")
+          onClicked: {
+            root.spotifyNotice = ""
+            root.spotifyHasReview = false
+            root.page = "tools"
+            toolsPane.openSpotifyReview()
+          }
+        }
+        Action { text: "×"; tooltipText: strings.t("dismiss"); onClicked: { root.spotifyNotice = ""; root.spotifyHasReview = false } }
+      }
       Ui.PanelSeparator { Layout.fillWidth: true; foreground: root.fg }
       GridLayout {
         Layout.fillWidth: true
@@ -423,7 +461,7 @@ Ui.Panel {
           Action { text: strings.t("paste"); onClicked: root.paste() }
           Action {
             text: strings.t(inspection.running ? "inspecting" : "inspect")
-            enabled: !!root.link && root.ready && !inspection.running
+            enabled: !!root.link && root.ready && !inspection.running && !root.isSpotifyUrl(root.link)
             onClicked: root.submit(true)
           }
           Action {
@@ -696,6 +734,7 @@ Ui.Panel {
           onFailure: message => root.failure = message
         }
         Tools {
+          id: toolsPane
           Layout.fillWidth: true
           visible: root.opened && root.page === "tools"
           catalog: strings
@@ -703,6 +742,30 @@ Ui.Panel {
           enabled: root.ready
           onFailure: message => root.failure = message
           onSubmitted: root.refresh()
+          onSpotifyQueued: function(added, skipped, reviewCount) {
+            root.refresh()
+            if (added > 0) {
+              root.spotifyHasReview = reviewCount > 0
+              root.spotifyNotice = reviewCount > 0
+                ? strings.t("spotifyBannerReview").arg(added).arg(reviewCount)
+                : strings.t("spotifyBannerQueued").arg(added)
+              root.page = "queue"
+              scroll.contentY = 0
+            } else if (reviewCount > 0) {
+              root.spotifyNotice = ""
+              root.spotifyHasReview = false
+              root.page = "tools"
+              toolsPane.openSpotifyReview()
+            }
+          }
+          onSpotifyReviewNeeded: function(sessionName, queuedCount, reviewCount) {
+            root.spotifyNotice = ""
+            root.spotifyHasReview = reviewCount > 0
+            if (root.page !== "tools") {
+              root.page = "tools"
+              toolsPane.openSpotifyReview()
+            }
+          }
         }
         Automation {
           id: automation
