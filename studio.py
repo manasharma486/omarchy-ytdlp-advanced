@@ -119,15 +119,8 @@ def run(data):
         model = local(data.get("model"))
         if data.get("translate") is True and model.name.lower().endswith(".en.bin"):
             raise ValueError("Translation needs a multilingual model")
-        # Check the result before publishing it. Whisper can report success with no text.
-        with tempfile.TemporaryDirectory() as tmp:
-            speech = Path(tmp) / "speech.srt"
-            captions.transcribe(local(data.get("source")), model, speech, language,
-                                data.get("translate") is True)
-            if not speech.is_file() or not speech.stat().st_size:
-                raise ValueError("No speech detected")
-            with output.open("xb") as dest:
-                dest.write(speech.read_bytes())
+        captions.transcribe(local(data.get("source")), model, output, language,
+                            data.get("translate") is True)
     elif mode in ("embed", "normalize"):
         source = local(data.get("source"))
         media.process(source, output, mode, target=integer(data.get("target", -16), -35, -5),
@@ -138,10 +131,8 @@ def run(data):
 
 
 def cancel(signum, frame):
-    # Child processes inherit this worker's private process group. Signal the
-    # group before unwinding subprocess.run and removing temporary files.
+    # Unwind run_tool so its private process group and staging files are cleaned up.
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    os.killpg(os.getpid(), signal.SIGTERM)
     raise RuntimeError("Cancelled")
 
 

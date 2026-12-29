@@ -19,3 +19,15 @@ The editor normalizes readable captions to one plain line each and omits comment
 - **Normalize** re-encodes the first audio track to Opus, MP3, M4A, FLAC or WAV with a loudness target between −35 and −5 LUFS. The default is −16 LUFS.
 
 Keep the shell running while a task is in progress. These local tasks run outside the download queue. Use **Cancel** in Studio to stop active media processing.
+
+## Runtime and file limits
+
+| Stage | Time allowed | Maximum file size |
+| --- | --- | --- |
+| Speech audio preparation with FFmpeg | 30 minutes | 512 MiB of temporary WAV audio |
+| Local transcription or translation with whisper-cli | 2 hours | 32 MiB of SRT subtitles |
+| Audio normalization or subtitle embedding | 2 hours | 32 GiB of media output |
+
+The same speech limits apply to the panel and `captions.py --model`. At 16 kHz mono, the audio budget accommodates about 4 hours and 39 minutes of decoded speech. Slow hardware may reach the runtime limit sooner. Split longer recordings into shorter clips.
+
+Each tool runs in its own process group. Timeout and cancellation stop that group. File-size limits apply during writing. The plugin checks the actual temporary file before passing it on and reads at most 32 MiB plus one overflow byte from a regular subtitle file. Use a real destination directory without symbolic links for speech output. A conflicting file is preserved.

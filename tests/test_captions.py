@@ -33,10 +33,12 @@ class Captions(unittest.TestCase):
             captions.finish_transcripts(options, 0, [self.file])
 
     def test_whisper(self):
-        def fake(cmd, check):
+        def fake(cmd, timeout, size):
+            if cmd[0] == "ffmpeg":
+                Path(cmd[-1]).write_bytes(b"audio")
             if cmd[0] == "whisper-cli":
                 self.assertIn("-tr", cmd)
                 Path(cmd[cmd.index("-of")+1] + ".srt").write_text("subtitles")
-        with patch("captions.subprocess.run", side_effect=fake):
+        with patch("captions.run_tool", side_effect=fake):
             captions.transcribe(self.file, self.file, self.root / "out", "auto", True)
         self.assertEqual((self.root / "out").read_text(), "subtitles")

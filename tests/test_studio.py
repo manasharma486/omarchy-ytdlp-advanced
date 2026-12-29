@@ -75,6 +75,7 @@ class Studio(unittest.TestCase):
         request = dict(mode="speech", model=str(self.source), source=str(self.source),
                        output=str(target), translate=True, language="hi")
         with patch("studio.captions.transcribe") as transcribe:
+            transcribe.side_effect = ValueError("No speech detected")
             with self.assertRaisesRegex(ValueError, "No speech"):
                 studio.run(request)
             self.assertFalse(target.exists())

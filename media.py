@@ -7,6 +7,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from captions import run_tool
+
+MAX_MEDIA_BYTES = 32 * 1024**3
+MEDIA_SECONDS = 2 * 3600
+
 AUDIO = {".mp3": ["libmp3lame", "-b:a", "192k"], ".m4a": ["aac", "-b:a", "192k"],
          ".opus": ["libopus", "-b:a", "128k"], ".flac": ["flac"], ".wav": ["pcm_s16le"]}
 
@@ -35,7 +40,9 @@ def process(source, output, mode, target=-16, subtitles=None):
         raise ValueError("Expected normalize or embed")
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         result = Path(tmp).resolve() / ("media" + suffix)
-        subprocess.run([*cmd, str(result)], check=True)
+        run_tool([*cmd, str(result)], MEDIA_SECONDS, MAX_MEDIA_BYTES)
+        if result.is_symlink() or not result.is_file() or not 0 < result.stat().st_size <= MAX_MEDIA_BYTES:
+            raise ValueError("Invalid or oversized media output")
         # Hard-link publication cannot replace a file created while FFmpeg was working.
         try:
             os.link(result, output)

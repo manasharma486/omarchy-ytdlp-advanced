@@ -179,21 +179,107 @@ def _write_one(dest, path):
     return str(out)
 
 
+# 16 kHz, 16-bit mono PCM consumes approximately 110 MiB per hour.
+MAX_AUDIO_BYTES = 512 * 1024 * 1024
+FFMPEG_SECONDS = 30 * 60
+WHISPER_SECONDS = 2 * 60 * 60
+
+
+def _exec_limited():
+    """Apply limits in a fresh process, never in the desktop shell or worker."""
+    import resource
+    import signal
+    import sys
+
+    tool, seconds, size, *args = sys.argv[2:]
+    if tool not in ("ffmpeg", "whisper-cli"):
+        raise ValueError("Unknown media tool")
+    # The extra byte distinguishes an overflow from a valid exact-size file,
+    # even when a tool ignores a short write and exits successfully.
+    limit = int(size) + 1
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    signal.alarm(int(float(seconds)) + 5)
+    os.execvp(tool, [tool, *args])
+
+
+def run_tool(command, timeout, max_bytes):
+    """Enforce wall time and a per-file limit. Never buffer subprocess logs."""
+    import signal
+    import sys
+    import time
+
+    tool = command[0]
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen([sys.executable, "-I", "-S", __file__, "--limited-tool",
+                             tool, str(timeout), str(max_bytes), *command[1:]],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        # Pin the process group until descendants have been stopped. wait()
+        # alone would reap the leader and allow reuse of its PID.
+        while not os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError(f"{tool} timed out after {timeout} seconds")
+            time.sleep(min(.1, remaining))
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+    if proc.returncode == -signal.SIGXFSZ:
+        raise ValueError(f"{tool} exceeded its file size limit")
+    if proc.returncode != 0:
+        raise ValueError(f"{tool} failed. Check the installed program, input and output limits.")
+
+
 def transcribe(media, model, output, language, translate):
-    # whisper.cpp uses a local model. No silent model download or cloud upload.
+    """Convert one local track and publish a complete, bounded SRT without replacement."""
     import tempfile
-    with tempfile.TemporaryDirectory() as tmp:
+
+    if not re.fullmatch("[a-z]{2,3}|auto", language):
+        raise ValueError("Enter auto or a two- or three-letter language code")
+    media, model = media.resolve(strict=True), model.resolve(strict=True)
+    if not media.is_file() or not model.is_file():
+        raise ValueError("Choose regular local media and model files")
+    with _directory(output.parent) as destination, tempfile.TemporaryDirectory() as tmp:
+        try:
+            os.stat(output.name, dir_fd=destination, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("Choose an unused output path")
         audio = Path(tmp) / "audio.wav"
-        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-protocol_whitelist",
-                        "file,pipe", "-i", str(media.resolve(strict=True)), "-vn", "-ac", "1",
-                        "-ar", "16000", "-c:a", "pcm_s16le", str(audio)], check=True)
+        run_tool(["ffmpeg", "-nostdin", "-loglevel", "error", "-n", "-protocol_whitelist",
+                  "file", "-i", str(media), "-vn", "-ac", "1", "-ar", "16000",
+                  "-c:a", "pcm_s16le", "-fs", str(MAX_AUDIO_BYTES + 1), str(audio)],
+                 FFMPEG_SECONDS, MAX_AUDIO_BYTES)
+        try:
+            info = audio.lstat()
+        except OSError as exc:
+            raise ValueError("FFmpeg produced no readable audio") from exc
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_AUDIO_BYTES:
+            raise ValueError("Invalid or oversized intermediate audio. Try a shorter clip.")
         base = Path(tmp) / "result"
-        subprocess.run(["whisper-cli", "-m", str(model.resolve(strict=True)), "-f", str(audio),
-                        "-l", language, "-osrt", "-of", str(base)] + (["-tr"] if translate else []),
-                       check=True)
-        data = base.with_suffix(".srt").read_bytes()
-        with output.open("xb") as handle:
-            handle.write(data)
+        run_tool(["whisper-cli", "-m", str(model), "-f", str(audio), "-l", language,
+                  "-osrt", "-of", str(base)] + (["-tr"] if translate else []),
+                 WHISPER_SECONDS, MAX_SUBTITLE_BYTES)
+        with _directory(base.parent) as folder:
+            try:
+                data = _read_regular(folder, "result.srt")
+            except FileNotFoundError:
+                raise ValueError("No speech detected") from None
+            except OSError as exc:
+                raise ValueError("Invalid subtitle output from Whisper") from exc
+        if not data.strip():
+            raise ValueError("No speech detected")
+        _publish(destination, output.name, data)
 
 
 def main():
@@ -272,7 +358,13 @@ def _finish_job():
 
 if __name__ == "__main__":
     import sys
-    if sys.argv[1:] == ["--finish-job"]:
+    if sys.argv[1:2] == ["--limited-tool"]:
+        _exec_limited()
+    elif sys.argv[1:] == ["--finish-job"]:
         _finish_job()
     else:
+        import signal
+        def stop(*_):
+            raise SystemExit(143)
+        signal.signal(signal.SIGTERM, stop)
         main()
