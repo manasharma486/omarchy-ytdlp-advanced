@@ -6,8 +6,12 @@ import qs.Commons as Commons
 import qs.Ui
 
 // Small menu that drops below the item it is declared in: the composer's
-// "More" modes, or a row's overflow actions. Call open(); `chosen(value)`
-// fires for the picked row and the menu closes itself.
+// "More" modes, the Download button's arrow, or a row's overflow actions. Call
+// open(); `chosen(value)` fires for the picked row and the menu closes itself.
+//
+// The menu stays inside the panel: when there is no room below its parent it
+// opens above it, and it is pushed sideways rather than cut off at an edge.
+// `flipped` and `shift` say what open() decided.
 //
 // `options` is [{value, label, icon?, destructive?, enabled?}]. `value` marks
 // the current choice, if the menu represents one.
@@ -32,8 +36,32 @@ Controls.Popup {
     chosen(String(option.value))
   }
 
-  x: alignRight && parent ? parent.width - width : 0
-  y: parent ? parent.height + Style.spacing.xxs : 0
+  // Set by place() each time the menu opens.
+  property bool flipped: false
+  property real shift: 0
+  readonly property real gap: Style.spacing.xxs
+
+  // Where a menu of this size fits around `anchor` (top-left corner and size
+  // of the parent, in the coordinates of an area `areaWidth` x `areaHeight`).
+  function fit(anchorX, anchorY, anchorWidth, anchorHeight, areaWidth, areaHeight) {
+    const below = areaHeight - (anchorY + anchorHeight + gap)
+    const above = anchorY - gap
+    const wanted = anchorX + (alignRight ? anchorWidth - width : 0)
+    const kept = Math.max(0, Math.min(wanted, areaWidth - width))
+    return {flipped: height > below && above > below, shift: kept - wanted}
+  }
+  function place() {
+    const area = Controls.Overlay.overlay
+    if (!parent || !area) { flipped = false; shift = 0; return }
+    const corner = parent.mapToItem(area, 0, 0)
+    const spot = fit(corner.x, corner.y, parent.width, parent.height, area.width, area.height)
+    flipped = spot.flipped
+    shift = spot.shift
+  }
+  onAboutToShow: place()
+
+  x: (alignRight && parent ? parent.width - width : 0) + shift
+  y: !parent ? 0 : flipped ? -height - gap : parent.height + gap
   width: menuWidth
   implicitHeight: Math.min(options.length, 8) * rowHeight + topPadding + bottomPadding
   leftPadding: Border.left(borderSpec) + Style.spacing.hairline
@@ -98,7 +126,7 @@ Controls.Popup {
         anchors.left: parent.left
         anchors.leftMargin: Style.spacing.controlPaddingX
         anchors.verticalCenter: parent.verticalCenter
-        width: visible ? implicitWidth : 0
+        width: row.modelData.icon ? implicitWidth : 0
         text: row.modelData.icon || ""
         color: row.ink
         font.pixelSize: Style.font.body

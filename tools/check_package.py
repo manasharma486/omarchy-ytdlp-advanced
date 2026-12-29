@@ -6,7 +6,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import zipfile
 
 
 def check(root):
@@ -58,18 +57,6 @@ def check(root):
         invoke("transfer.py", payload={"action": "export", "session": session["session"],
                                       "format": "json", "dest": str(target)})
         assert "Field Notes" in target.read_text()
-        media = home / "media"
-        media.mkdir()
-        (media / "01.mp4").write_bytes(b"test fixture")
-        (media / "01.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n")
-        (media / "secret.txt").write_text("unrelated")
-        archive = home / "media.zip"
-        invoke("archive.py", payload={"action": "zip", "source": str(media), "dest": str(archive),
-                                     "authorized": True, "sidecars": True})
-        with zipfile.ZipFile(archive) as bundle:
-            assert {Path(n).name for n in bundle.namelist()} == {"01.mp4", "01.srt"}
-            assert bundle.testzip() is None
-        assert (media / "01.mp4").read_bytes() == b"test fixture"
         print("Verified packaged plugin", manifest["version"])
 
 

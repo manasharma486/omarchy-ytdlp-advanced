@@ -37,8 +37,9 @@ TERMINAL = ("completed", "failed", "cancelled")
 SOURCES = {
     "pause": ("queued", "running"), "resume": ("paused",),
     "cancel": ("queued", "running", "paused"), "retry": TERMINAL,
-    "remove": TERMINAL, "move": ("queued",),
+    "remove": TERMINAL, "move": ("queued",), "take": ("queued", "paused"),
 }
+MAX_TAKEN = 1024 * 1024
 REPORT = [
     "--newline", "--progress", "--no-colors", "--no-simulate",
     "--progress-template", "download:MADN_PROGRESS:[%(progress._percent_str|null)j,"
@@ -140,7 +141,7 @@ def _summary(job):
         return value[:size] if isinstance(value, str) else ""
 
     path = job.get("path") or ""
-    result = {k: job.get(k, 0) for k in ("progress", "created", "speed_bps", "item", "count")
+    result = {k: job.get(k, 0) for k in ("progress", "created", "finished", "speed_bps", "item", "count")
               if isinstance(job.get(k, 0), (int, float))}
     result.update(id=job["id"], status=job["status"], title=text("title", 512),
                   url=text("url", 2048), phase=text("phase", 40), speed=text("speed", 64),
@@ -223,8 +224,55 @@ def _get(db, job_id):
     return json.loads(row[0])
 
 
+def _abandoned(job):
+    """Describe a deleted job's recorded private folders, with nothing else from its record."""
+    identity = job.get("scratch_identity")
+    options = job.get("options")
+    if not isinstance(identity, dict) or not identity or not isinstance(options, dict):
+        return None
+    record = dict(id=job["id"], path=job.get("path") or "", options={"dest": options.get("dest")},
+                  scratch_identity=identity)
+    record.update({key: job[key] for key in ("boot", "pid", "start_ticks") if key in job})
+    return record
+
+
+def _clear_queue(db, discard):
+    # The caller holds the writer lock. The worker observes a missing row the
+    # same way as a cancelled one. It stops the process group and never saves.
+    keys = [key for key, in db.execute(f"SELECT id FROM jobs WHERE {_STATE} IN {_PENDING}")]
+    for key in keys:
+        job = _get(db, key)
+        if job["status"] == "running":
+            # Stop promptly even if the worker crashed just before this request.
+            _signal(job, signal.SIGTERM)
+        record = _abandoned(job)
+        if record and discard is not None:
+            discard.append(record)
+    return db.execute(f"DELETE FROM jobs WHERE {_STATE} IN {_PENDING}").rowcount
+
+
+def _patched(db, job_id, patch):
+    """Validate a retry with changed options before taking the writer lock, as add does."""
+    from download import build_args
+    if not isinstance(patch, dict):
+        raise ValueError("Options must be an object")
+    patch = json.loads(json.dumps(patch, allow_nan=False))
+    job = _get(db, job_id)
+    if job["status"] not in SOURCES["retry"]:
+        raise ValueError(f"Cannot retry a {job['status']} job")
+    stored = job.get("options")
+    options = dict(stored) if isinstance(stored, dict) else {}
+    for key, value in patch.items():
+        if value is None:
+            options.pop(key, None)  # JSON merge patch: null removes a stored option.
+        else:
+            options[key] = value
+    build_args(job.get("url"), options)
+    return job.get("url"), stored, options
+
+
 def _command(db, command, url=None, options=None, job_id=None, direction=None, urls=None,
-             offset=0, limit=PAGE_SIZE, section="all", search=""):
+             offset=0, limit=PAGE_SIZE, section="all", search="", discard=None):
     if command == "settings":
         if options:
             n = options.get("concurrency")
@@ -258,6 +306,8 @@ def _command(db, command, url=None, options=None, job_id=None, direction=None, u
         return ids
     if command == "clear":
         return {"removed": _prune(db, 0)}
+    if command == "clear-queue":
+        return {"removed": _clear_queue(db, discard)}
     if command == "list":
         return _page(db, offset, limit, section, search)
     if command == "stats":
@@ -265,12 +315,29 @@ def _command(db, command, url=None, options=None, job_id=None, direction=None, u
         return dict(total=sum(counts.get(s, 0) for s in ("running", "queued", "paused", *TERMINAL)),
                     active=counts.get("running", 0),
                     **{s: counts.get(s, 0) for s in ("queued", "paused", *TERMINAL)})
+    patched = None
+    if command == "retry" and options is not None:
+        patched = _patched(db, job_id, options)
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
     job = _get(db, job_id)
     if command == "get":
         return job
     if job["status"] not in SOURCES[command]:
         raise ValueError(f"Cannot {command} a {job['status']} job")
-    if command == "remove":
+    if patched:
+        # Another command may have replaced the request during validation.
+        if (job.get("url"), job.get("options")) != patched[:2]:
+            raise ValueError("Job changed during retry. Try again.")
+        job["options"] = patched[2]
+    if command in ("remove", "take"):
+        if command == "take":
+            # Refuse before deleting. The caller must receive the whole request.
+            if len(json.dumps(dict(job, paths=[]))) > MAX_TAKEN:
+                raise ValueError("Job is too large to edit")
+            record = _abandoned(job)
+            if record and discard is not None:
+                discard.append(record)
         db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
     elif command == "move":
         queue = db.execute(f"SELECT pos,id FROM jobs WHERE {_STATE}='queued' ORDER BY pos").fetchall()
@@ -488,8 +555,13 @@ def _remove_empty_scratch(path, fd, identity):
 
 def _clear_abandoned(job, group):
     """Only remove temporary data from this job's previously created folder."""
-    if (not re.fullmatch(r"[0-9a-f]{32}", job["id"]) or group not in ("aria2", "native")
-            or job.get("status") != "completed" or not job.get("path")):
+    if job.get("status") != "completed" or not job.get("path"):
+        return
+    _clear_scratch(job, group)
+
+
+def _clear_scratch(job, group):
+    if not re.fullmatch(r"[0-9a-f]{32}", job["id"]) or group not in ("aria2", "native"):
         return
     expected = job.get("scratch_identity", {}).get(group)
     if not expected:
@@ -501,8 +573,8 @@ def _clear_abandoned(job, group):
         return
     try:
         root = os.fstat(rootfd)
-        if (not _owns_scratch(rootfd, expected)
-                or Path(job["path"]).resolve().is_relative_to(previous.resolve())):
+        if (not _owns_scratch(rootfd, expected) or job.get("path")
+                and Path(job["path"]).resolve().is_relative_to(previous.resolve())):
             return
         for _, dirs, files, fd in os.fwalk(".", topdown=False, dir_fd=rootfd, follow_symlinks=False):
             for name in files:
@@ -601,6 +673,32 @@ def _cleanup():
         pass
     if job["recovery"]:
         _clear_abandoned(job, "native" if group == "aria2" else "aria2")
+
+
+def _alive(job):
+    pid = job.get("pid")
+    return (job.get("boot") == BOOT and type(pid) is int and pid > 1 and bool(job.get("start_ticks"))
+            and _identity(pid) == job["start_ticks"])
+
+
+def _discard():
+    """Remove partial data of jobs deleted from the queue. Runs detached, after the commit."""
+    # Best effort only. No queue command waits for a signal or a directory walk.
+    signal.alarm(30)
+    records = [job for job in json.load(sys.stdin) if isinstance(job, dict)]
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and any(_alive(job) for job in records):
+        time.sleep(.05)
+    for job in records:
+        _signal(job, signal.SIGKILL)  # No worker was left to stop this group.
+    # A worker kills a paused or cleared job's group within a second.
+    time.sleep(1)
+    for job in records:
+        for group in ("native", "aria2"):
+            try:
+                _clear_scratch(job, group)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+                pass
 
 
 class Download:
@@ -1125,10 +1223,14 @@ def dispatch(command, **kwargs):
     with closing(_connect(root)) as db, private_file(root / "worker.lock", create=True) as lock:
         if command == "worker":
             return _worker(db, lock)
+        discard = []
+        if command in ("clear-queue", "take"):
+            kwargs["discard"] = discard
         with db:
             # Producers begin their own transaction after validating the
             # whole request. Capacity checks and inserts stay atomic.
-            if command not in ("add", "add_batch"):
+            if command not in ("add", "add_batch") and not (
+                    command == "retry" and kwargs.get("options") is not None):
                 db.execute("BEGIN IMMEDIATE")
             result = _command(db, command, **kwargs)
             # Also recover interrupted queues after logout/crash on the next poll.
@@ -1137,7 +1239,13 @@ def dispatch(command, **kwargs):
                 subprocess.Popen([sys.executable, str(Path(__file__).with_name("main.py")), "worker"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
-            return result
+        if discard:
+            # Only after the deletion committed. A rolled back request keeps its partial files.
+            try:
+                _helper("--discard", discard, subprocess.DEVNULL)
+            except OSError:
+                pass
+        return result
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--launch"]:
@@ -1148,6 +1256,8 @@ if __name__ == "__main__" and sys.argv[1:] == ["--launch"]:
         sys.exit(1)
 elif __name__ == "__main__" and sys.argv[1:] == ["--cleanup"]:
     _cleanup()
+elif __name__ == "__main__" and sys.argv[1:] == ["--discard"]:
+    _discard()
 elif __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--reveal":
     signal.alarm(15)
     destination = Path(sys.argv[2]).resolve(strict=True)

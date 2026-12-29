@@ -20,7 +20,6 @@ import spotify  # noqa: E402
 import transfer  # noqa: E402
 import ytmusic  # noqa: E402
 
-SECRET = "s3cr3t-token-value-0123456789"
 HEADER = "Track Name,Artist Name(s),Duration (ms),Track URI,Album Name,ISRC\n"
 SONGS = {  # title -> (artist, duration_ms, spotify id, video id)
     "Alpha": ("Ann", 200000, "A" * 22, "aaaaaaaaaa1"),
@@ -74,8 +73,6 @@ class TransferCase(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, self.env)
         patcher.start()
         self.addCleanup(patcher.stop)
-        for name in ("SPOTIFY_ACCESS_TOKEN", "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET"):
-            os.environ.pop(name, None)
         self.search = Search()
         hook = mock.patch.object(transfer, "SEARCH", self.search)
         hook.start()
@@ -124,75 +121,39 @@ class ImportTests(TransferCase):
             self.assertIn("own playlist", self.expect_error(**request))
         self.assertEqual(list(self.state.glob("*.json")), [])
 
-    def test_url_import_requires_network_and_points_to_file_import(self):
-        with mock.patch.object(spotify, "fetch") as fetch:
-            error = self.expect_error(action="import", own=True, source={"kind": "url", "value": "spotify:playlist:" + "P" * 22})
-            self.expect_error(action="import", own=True, network="true",
-                      source={"kind": "url", "value": "spotify:playlist:" + "P" * 22})
-        fetch.assert_not_called()
-        self.assertIn("Network", error)
-        self.assertIn("CSV or JSON file", error)
-
-    def test_url_import_passes_credentials_and_never_stores_them(self):
-        seen = {}
-
-        def fetch(url, credentials=None, cancelled=None, progress=None):
-            seen.update(url=url, credentials=credentials)
-            progress(1, 2)
-            progress(2, 2)
-            return {"kind": "playlist", "id": "P" * 22, "name": "Mine", "total": 2, "tracks": [
-                {"title": "Alpha", "artists": ["Ann"], "duration_ms": 200000, "spotify_id": "A" * 22,
-                 "album": "Secret Album", "isrc": "USABC1234567", "explicit": True, "added_by": "me"},
-                {"title": "Beta", "artists": ["Bob"], "duration_ms": 180000, "spotify_id": "B" * 22}]}
-
-        url = "https://open.spotify.com/playlist/" + "P" * 22 + "?si=sharetoken123"
-        with mock.patch.object(spotify, "fetch", fetch):
-            events, code = self.call(action="import", own=True, network=True, source={"kind": "url", "value": url},
-                                     credentials={"token": SECRET})
-            again = self.done(action="import", own=True, network=True, credentials={"token": SECRET},
-                              source={"kind": "url", "value": "spotify:playlist:" + "P" * 22})
-        self.assertEqual(code, 0)
-        self.assertEqual(seen["credentials"], {"token": SECRET})
-        self.assertEqual([e for e in events if e["event"] == "progress"],
-                         [{"event": "progress", "done": 1, "total": 2}, {"event": "progress", "done": 2, "total": 2}])
-        done = events[-1]
-        self.assertEqual((done["name"], done["count"], done["added"], done["kept"]), ("Mine", 2, 2, 0))
-        self.assertEqual((again["session"], again["added"], again["kept"]), (done["session"], 0, 2))
-        stored = (self.state / f"{done['session']}.json").read_text()
-        for word in (SECRET, "sharetoken123", "Secret Album", "USABC1234567", "explicit", "added_by"):
-            self.assertNotIn(word, stored + json.dumps(events))
-        session = json.loads(stored)
-        self.assertEqual(session["source"], {"kind": "url", "value": "https://open.spotify.com/playlist/" + "P" * 22})
-        self.assertEqual(sorted(session), ["id", "name", "rows", "source", "updated", "version"])
-        self.assertEqual(sorted(session["rows"][0]["track"]), ["artists", "duration_ms", "spotify_id", "title"])
-
-    def test_credentials_are_scrubbed_from_errors(self):
-        def fetch(url, credentials=None, cancelled=None, progress=None):
-            raise ValueError(f"HTTP 401 for Bearer {credentials['token']} " + "x" * 600)
-
-        with mock.patch.object(spotify, "fetch", fetch):
-            error = self.expect_error(action="import", own=True, network=True, credentials={"token": SECRET},
-                              source={"kind": "url", "value": "spotify:playlist:" + "P" * 22})
-        self.assertNotIn(SECRET, error)
-        self.assertIn("***", error)
-        with mock.patch.dict(os.environ, {"SPOTIFY_CLIENT_ID": "client-id-123", "SPOTIFY_CLIENT_SECRET": SECRET}), \
-                mock.patch.object(spotify, "fetch", side_effect=OSError(f"bad {SECRET} client-id-123")):
-            error = self.expect_error(action="import", own=True, network=True,
-                              source={"kind": "url", "value": "spotify:playlist:" + "P" * 22})
-            status = self.done(action="status")
-        self.assertEqual(error, "bad *** ***")
-        self.assertEqual(status["credentials"], "client")
-        self.assertNotIn(SECRET, json.dumps(status))
-
-    def test_cancelled_fetch_reports_cancelled_and_saves_nothing(self):
-        def fetch(url, credentials=None, cancelled=None, progress=None):
-            raise spotify.Cancelled("Cancelled")
-
-        with mock.patch.object(spotify, "fetch", fetch):
-            events, code = self.call(action="import", own=True, network=True,
-                                     source={"kind": "url", "value": "spotify:playlist:" + "P" * 22})
-        self.assertEqual((events, code), ([{"event": "cancelled"}], 0))
+    def test_link_source_is_refused_and_points_to_a_csv_export(self):
+        links = ("spotify:playlist:" + "P" * 22, "https://open.spotify.com/playlist/" + "P" * 22 + "?si=x",
+                 "https://open.spotify.com/track/" + "A" * 22, "", None, str(self.csv))
+        self.csv.write_text(HEADER + line("Alpha"))
+        with mock.patch("socket.socket", side_effect=AssertionError("network")), \
+                mock.patch("socket.getaddrinfo", side_effect=AssertionError("network")):
+            for value in links:
+                for extra in ({}, {"network": True}, {"network": True, "credentials": {"token": "abc-token-value"}}):
+                    with self.subTest(value=value, extra=extra):
+                        error = self.expect_error(action="import", own=True, source={"kind": "url", "value": value}, **extra)
+                        self.assertEqual(error, transfer.LINK_SOURCE)
+        self.assertIn("CSV file", transfer.LINK_SOURCE)
+        self.assertIn("Exportify", transfer.LINK_SOURCE)
+        self.assertEqual(self.search.calls, [])
         self.assertEqual(list(self.state.glob("*.json")), [])
+        # The consent gate comes first, whatever the source.
+        self.assertIn("own playlist", self.expect_error(action="import", source={"kind": "url", "value": links[0]}))
+
+    def test_request_values_and_the_environment_never_reach_a_file_import(self):
+        self.csv.write_text(HEADER + line("Alpha"))
+        secret = "s3cr3t-token-value-0123456789"
+        with mock.patch.dict(os.environ, {"SPOTIFY_ACCESS_TOKEN": secret, "SPOTIFY_CLIENT_ID": secret,
+                                          "SPOTIFY_CLIENT_SECRET": secret}):
+            events, code = self.call(action="import", own=True, network=True, credentials={"token": secret},
+                                     source={"kind": "file", "value": str(self.csv)})
+            status = self.done(action="status")
+        self.assertEqual((code, [event["event"] for event in events]), (0, ["done"]))
+        self.assertEqual(sorted(events[0]), ["added", "count", "event", "kept", "name", "session"])
+        self.assertEqual(sorted(status), ["event", "sessions", "ytmusicapi"])
+        stored = (self.state / f"{events[0]['session']}.json").read_text()
+        self.assertNotIn(secret, stored + json.dumps(events) + json.dumps(status))
+        self.assertEqual(sorted(json.loads(stored)), ["id", "name", "rows", "source", "updated", "version"])
+        self.assertEqual(json.loads(stored)["source"], {"kind": "file", "value": str(self.csv)})
 
     def test_cancelled_file_import_saves_nothing(self):
         self.csv.write_text(HEADER + line("Alpha"))
@@ -215,11 +176,6 @@ class ImportTests(TransferCase):
             self.csv.write_bytes(content.encode("latin-1"))
             self.expect_error(action="import", own=True, source={"kind": "file", "value": str(self.csv)})
             self.assertEqual((self.state / f"{session}.json").read_bytes(), before)
-        empty = {"kind": "playlist", "id": "P" * 22, "name": "Mine", "total": 0, "tracks": []}
-        with mock.patch.object(spotify, "fetch", return_value=empty):
-            error = self.expect_error(action="import", own=True, network=True,
-                              source={"kind": "url", "value": "spotify:playlist:" + "P" * 22})
-        self.assertIn("No tracks", error)
         self.assertEqual([p.name for p in self.state.glob("*.json")], [f"{session}.json"])
 
     def test_file_import_then_show_keeps_only_track_fields(self):
@@ -237,14 +193,18 @@ class ImportTests(TransferCase):
         self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
         self.assertEqual([p.name for p in self.state.iterdir() if p.name.endswith(".tmp")], [])
         status = self.done(action="status")
-        self.assertEqual(status["credentials"], "none")
+        self.assertEqual(sorted(status), ["event", "sessions", "ytmusicapi"])
         self.assertIsInstance(status["ytmusicapi"], bool)
         self.assertEqual([(s["id"], s["name"], s["count"], s["matched"]) for s in status["sessions"]],
                          [(done["session"], "list", 3, 0)])
 
     def test_file_source_must_be_absolute_and_known_kind(self):
         self.assertIn("absolute", self.expect_error(action="import", own=True, source={"kind": "file", "value": "list.csv"}))
-        self.expect_error(action="import", own=True, source={"kind": "ftp", "value": "x"})
+        self.assertEqual(self.expect_error(action="import", own=True, source={"kind": "ftp", "value": "x"}), "Unknown source")
+        for value in ("", "  ", None, 5):
+            self.assertIn("Choose an exported", self.expect_error(action="import", own=True,
+                                                                  source={"kind": "file", "value": value}))
+        self.expect_error(action="import", own=True, source="list.csv")
         self.assertIn("source", self.expect_error(action="import", own=True))
 
     def test_relative_state_home_falls_back_to_home(self):
@@ -627,11 +587,14 @@ class ExportsTests(TransferCase):
         new = self.put("new.CSV", "\ufeff" + HEADER + line("Alpha") + ",Nobody,1,\n", age=5)
         self.put("middle.csv", '"Track URI";"Track Name"\n"spotify:track:' + "A" * 22 + '";"Alpha"\n', age=50)
         result = self.done(action="exports")
-        self.assertEqual(result["folder"], str(self.folder))
+        folder = str(self.folder)
+        self.assertEqual((result["folder"], result["folders"]), (folder, [folder]))
         self.assertEqual(result["exports"], [
-            {"path": str(new), "name": "new.CSV", "modified": self.clock - 5, "tracks": 1},
-            {"path": str(self.folder / "middle.csv"), "name": "middle.csv", "modified": self.clock - 50, "tracks": 1},
-            {"path": str(self.folder / "old.csv"), "name": "old.csv", "modified": self.clock - 500, "tracks": 2},
+            {"path": str(new), "name": "new.CSV", "folder": folder, "modified": self.clock - 5, "tracks": 1},
+            {"path": str(self.folder / "middle.csv"), "name": "middle.csv", "folder": folder,
+             "modified": self.clock - 50, "tracks": 1},
+            {"path": str(self.folder / "old.csv"), "name": "old.csv", "folder": folder,
+             "modified": self.clock - 500, "tracks": 2},
         ])
         self.assertFalse(self.state.exists())  # listing needs and creates no state
         # A listed path is accepted by the importer as it is.
@@ -763,8 +726,106 @@ class ExportsTests(TransferCase):
             with self.subTest(value=value):
                 self.assertEqual(self.names(), ["default.csv"])
         (config / "user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/absent"\n')
-        self.assertEqual(self.done(action="exports"), {"event": "done", "folder": str(self.root / "home" / "absent"),
+        absent = str(self.root / "home" / "absent")
+        self.assertEqual(self.done(action="exports"), {"event": "done", "folder": absent, "folders": [absent],
                                                        "exports": []})
+        # A missing download folder does not hide the extra folders.
+        result = self.done(action="exports", folders=[str(other)])
+        self.assertEqual((result["folder"], result["folders"]), (absent, [absent, str(other)]))
+        self.assertEqual([(item["name"], item["folder"]) for item in result["exports"]], [("other.csv", str(other))])
+
+    def extra(self, name):
+        folder = self.root / name
+        folder.mkdir()
+        return folder
+
+    def test_extra_folders_are_merged_newest_first(self):
+        music, lists = self.extra("music"), self.extra("lists")
+        self.put("d-old.csv", age=400)
+        self.put("d-new.csv", age=10)
+        self.put("m-mid.csv", age=100, folder=music)
+        self.put("m-newest.csv", age=1, folder=music)
+        self.put("l-mid.csv", age=200, folder=lists)
+        self.put("l-tie.csv", age=10, folder=lists)  # same second as d-new.csv: the download folder goes first
+        os.utime(lists / "l-tie.csv", ns=((self.clock - 10) * 10**9,) * 2)
+        os.utime(self.folder / "d-new.csv", ns=((self.clock - 10) * 10**9,) * 2)
+        (music / "deep").mkdir()
+        self.put("nested.csv", folder=music / "deep")
+        self.put("notes.csv", "a,b\n1,2\n", folder=lists)
+        result = self.done(action="exports", folders=[str(music), str(lists)])
+        self.assertEqual(result["folder"], str(self.folder))
+        self.assertEqual(result["folders"], [str(self.folder), str(music), str(lists)])
+        self.assertEqual([(item["name"], item["folder"]) for item in result["exports"]], [
+            ("m-newest.csv", str(music)), ("d-new.csv", str(self.folder)), ("l-tie.csv", str(lists)),
+            ("m-mid.csv", str(music)), ("l-mid.csv", str(lists))])  # d-old.csv is the sixth
+        for item in result["exports"]:
+            self.assertEqual(item["path"], os.path.join(item["folder"], item["name"]))
+            self.assertEqual(sorted(item), ["folder", "modified", "name", "path", "tracks"])
+        self.assertEqual(len(result["exports"]), transfer.EXPORT_LIMIT)
+        self.assertEqual(self.names(folders=[str(music), str(lists)], since=self.clock - 10),
+                         ["m-newest.csv", "d-new.csv", "l-tie.csv"])
+        self.assertEqual(self.names(folders=[]), ["d-new.csv", "d-old.csv"])
+        self.assertFalse(self.state.exists())
+        # A listed path from an extra folder is accepted by the importer as it is.
+        picked = result["exports"][0]["path"]
+        self.assertEqual(self.done(action="import", own=True, source={"kind": "file", "value": picked})["count"], 2)
+
+    def test_extra_folders_repeat_and_symlink_resolve_to_one_scan(self):
+        music = self.extra("music")
+        self.put("m.csv", folder=music)
+        self.put("d.csv", age=5)
+        (self.root / "alias").symlink_to(music, target_is_directory=True)
+        with mock.patch.object(transfer, "folder_exports", wraps=transfer.folder_exports) as scan:
+            result = self.done(action="exports", folders=[str(music), str(music) + "/", str(self.root / "alias"),
+                                                          str(self.folder)])
+        self.assertEqual(scan.call_count, 2)
+        self.assertEqual(result["folders"], [str(self.folder), str(music)])
+        self.assertEqual([(item["name"], item["folder"]) for item in result["exports"]],
+                         [("m.csv", str(music)), ("d.csv", str(self.folder))])
+
+    def test_extra_folders_are_validated_before_anything_is_listed(self):
+        self.put("d.csv")
+        music = self.extra("music")
+        (music / "file.csv").write_text(HEADER + line("Alpha"))
+        (self.root / "dangling").symlink_to(self.root / "nowhere")
+        more = [str(self.extra(f"extra{index}")) for index in range(transfer.EXPORT_FOLDERS + 1)]
+        self.assertEqual(transfer.EXPORT_FOLDERS, 4)
+        self.assertEqual(self.names(folders=more[:4]), ["d.csv"])
+        with mock.patch.object(transfer, "folder_exports", wraps=transfer.folder_exports) as scan:
+            for bad, message in (
+                (more, "at most 4"), (str(music), "must be a list"), ({"a": str(music)}, "must be a list"),
+                (None, "must be a list"), (True, "must be a list"),
+                (["music"], "absolute path"), (["~/music"], "absolute path"), ([""], "absolute path"),
+                ([5], "absolute path"), ([None], "absolute path"), ([[str(music)]], "absolute path"),
+                ([str(music) + "/../music"], "absolute path"), ([str(music / "..")], "absolute path"),
+                (["/.."], "absolute path"), ([str(music) + "\0"], "absolute path"),
+                ([str(music) + "\n"], "absolute path"), (["/" + "x" * 5000], "absolute path"),
+                ([str(self.root / "nowhere")], "Not an existing folder"),
+                ([str(self.root / "dangling")], "Not an existing folder"),
+                ([str(music / "file.csv")], "Not an existing folder"),
+                ([str(music), str(self.root / "nowhere")], "Not an existing folder"),
+            ):
+                with self.subTest(folders=bad):
+                    self.assertIn(message, self.expect_error(action="exports", folders=bad))
+            self.assertEqual(scan.call_count, 0)
+
+    def test_scan_and_byte_bounds_apply_to_each_folder(self):
+        music = self.extra("music")
+        for index in range(3):
+            self.put(f"d{index}.csv", age=10 + index)
+            self.put(f"m{index}.csv", age=20 + index, folder=music)
+        size = (self.folder / "d0.csv").stat().st_size
+        with mock.patch.object(transfer, "EXPORT_BYTES", 2 * size):  # two full reads in each folder, not two in all
+            self.assertEqual(self.names(folders=[str(music)]), ["d0.csv", "d1.csv", "m0.csv", "m1.csv"])
+        for index in range(4):  # newer tables that are not playlists use up a folder's scan
+            self.put(f"table{index}.csv", "a,b\n1,2\n", age=-1 - index)
+        with mock.patch.object(transfer, "EXPORT_SCAN", 5), mock.patch.object(
+                transfer, "read_export", wraps=transfer.read_export) as read:
+            self.assertEqual(self.names(folders=[str(music)]), ["d0.csv", "m0.csv", "m1.csv", "m2.csv"])
+        self.assertEqual(read.call_count, 5 + 3)
+        for index in range(8):  # one folder alone can fill the list, and never more than the limit is returned
+            self.put(f"n{index}.csv", age=index, folder=music)
+        self.assertEqual(self.names(folders=[str(music)]), [f"n{index}.csv" for index in range(5)])
 
     def test_cancel_and_cli(self):
         self.put("list.csv")
@@ -772,7 +833,8 @@ class ExportsTests(TransferCase):
         self.assertEqual((events, code), ([{"event": "cancelled"}], 0))
         env = {"HOME": self.env["HOME"], "XDG_STATE_HOME": self.env["XDG_STATE_HOME"], "PATH": os.defpath,
                "PYTHONDONTWRITEBYTECODE": "1"}
-        request = json.dumps({"action": "exports", "since": self.clock, "panel": True}).encode()
+        request = json.dumps({"action": "exports", "since": self.clock, "panel": True,
+                              "folders": [str(self.root / "out")]}).encode()
         result = subprocess.run([sys.executable, str(ROOT / "transfer.py")], input=request, capture_output=True,
                                 env=env, timeout=30)
         self.assertEqual((result.returncode, result.stderr), (0, b""))
@@ -794,9 +856,15 @@ class ProtocolTests(TransferCase):
                      "yt-dlp", "enqueue"):
             self.assertNotIn(word, source)
         self.assertEqual(set(transfer.ACTIONS), {"status", "import", "show", "match", "select", "export", "exports"})
-        # Listing exports reads local files only: nothing in it reaches the search or Spotify.
+        # Nothing contacts Spotify or takes sign-in data: the only network use is the opt-in search in ytmusic.
+        for word in ("spotify.fetch", "spotify.request", "SPOTIFY_", "credential", "token", "secret", "urllib",
+                     "socket", "http.client", "api.spotify.com", "accounts.spotify.com"):
+            self.assertNotIn(word, source)
+        for name in ("scrub", "secrets"):
+            self.assertFalse(hasattr(transfer, name), name)
+        # Listing exports reads local files only: nothing in it reaches the search.
         listing = source[source.index("def download_dir():"):source.index("ACTIONS = {")]
-        for word in ("spotify.fetch", "matcher(", "ytmusic", "urllib", "socket", "save(", "state_dir("):
+        for word in ("matcher(", "ytmusic", "save(", "state_dir("):
             self.assertNotIn(word, listing)
         self.assertEqual(listing.count("os.O_NOFOLLOW"), 1)
         self.assertIn("follow_symlinks=False", listing)
@@ -812,11 +880,15 @@ class ProtocolTests(TransferCase):
         lines = result.stdout.decode().splitlines()
         self.assertEqual(len(lines), 1)
         status = json.loads(lines[0])
-        self.assertEqual((status["event"], status["credentials"], status["sessions"][0]["id"]), ("done", "none", session))
-        result = self.cli(json.dumps({"action": "show", "session": "f" * 16, "credentials": {"token": SECRET}}).encode())
+        self.assertEqual((status["event"], status["sessions"][0]["id"]), ("done", session))
+        self.assertEqual(sorted(status), ["event", "sessions", "ytmusicapi"])
+        result = self.cli(json.dumps({"action": "show", "session": "f" * 16}).encode())
         self.assertEqual((result.returncode, result.stderr), (1, b""))
         self.assertEqual(json.loads(result.stdout)["event"], "error")
-        self.assertNotIn(SECRET.encode(), result.stdout)
+        link = {"action": "import", "own": True, "network": True, "source": {"kind": "url", "value": "spotify:playlist:" + "P" * 22}}
+        result = self.cli(json.dumps(link).encode())
+        self.assertEqual((result.returncode, result.stderr), (1, b""))
+        self.assertEqual(json.loads(result.stdout), {"event": "error", "error": transfer.LINK_SOURCE})
         for payload in (b"not json", b"", b"[1]", b" " * (transfer.LIMIT + 1)):
             result = self.cli(payload)
             self.assertEqual(result.returncode, 1)

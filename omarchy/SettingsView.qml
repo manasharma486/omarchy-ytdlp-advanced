@@ -6,147 +6,146 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// Settings: General, site rules with statistics and backup, Engine,
-// Diagnostics and About, as stacked collapsible sections.
+// The Settings page: General, Remembered sites, Health, Statistics & backup
+// and About, as stacked collapsible sections under the panel's SubHeader.
 //
 // It also answers two questions for the panel while it is not showing: which
-// saved site settings apply to the current link (the site* properties and
-// signals, backed by Preferences), and whether something needs attention.
+// remembered site settings apply to the composer's link (the site* properties
+// and signals, backed by Preferences), and whether something needs attention
+// (the dot on the gear, backed by Health).
+//
+// Nothing runs at load. `active` (the panel opened) reads the local engine
+// status once; showing the page reads the sites, the report and the health
+// check. Everything else waits for its button.
 ColumnLayout {
   id: root
 
   required property var catalog
-  // The link in the composer; site rules are looked up for its host.
+  // The link in the composer; remembered sites are looked up for its host.
   required property string link
   required property var options
+  // Fill in a link from the clipboard when the panel opens.
   required property bool watchClipboard
   required property int concurrency
-  // True once the panel is open. The first time, the local engine status is
-  // read so the health dot can show without visiting this page.
+  // True once the panel is open.
   property bool active: false
   property color foreground: Commons.Color.popups.text
 
-  // Site-rule lookup state for the composer's link.
+  // Site lookup state for the composer's link.
   readonly property string siteLink: preferences.link
   readonly property string siteHost: preferences.selectedHost
   readonly property bool siteLoaded: preferences.loaded
   readonly property bool siteResolving: preferences.resolving
 
-  readonly property string channelInUse: options.engine || "system"
-  readonly property bool engineMissing: engines[channelInUse]?.installed === false
-  readonly property bool programMissing: {
-    const required = channelInUse === "system" ? ["yt-dlp", "ffmpeg", "ffprobe"] : ["ffmpeg", "ffprobe"]
-    if (report?.packages) return report.packages.some(item => required.includes(item.program) && !item.found)
-    return !!dependencies && (!dependencies.ffmpeg || !dependencies.ffprobe)
-  }
-  readonly property bool needsAttention: engineMissing || programMissing
+  // Health, as the panel and the render scripts know it.
+  property alias engines: health.engines
+  property alias dependencies: health.dependencies
+  property alias report: health.report
+  property alias plan: health.plan
+  property alias channel: health.channel
+  property alias check: health.check
+  property alias musicSearch: health.musicSearch
+  readonly property bool busy: health.busy
+  readonly property bool engineMissing: health.engineMissing
+  readonly property bool programMissing: health.programMissing
+  readonly property bool needsAttention: health.needsAttention
 
   signal failure(string message)
   signal watchClipboardToggled()
   signal concurrencyChosen(int value)
+  // A default download option was changed here ("completion", "engine");
+  // `undefined` removes the key. The panel maps it to its change(key, value).
+  signal optionChanged(string key, var value)
   // A lookup for a new link began; then either applyOptions() or siteLookupFailed().
   signal siteLookupStarted()
   signal siteLookupFailed(string message)
   signal applyOptions(var values)
   signal presetsChanged()
 
-  // Opens the section that explains the health dot.
-  function showAttention() {
-    if (engineMissing) engineSection.expanded = true
-    if (programMissing || !engineMissing) diagnosticsSection.expanded = true
-    if (!report) run("doctor")
-  }
+  // Opens the section that explains the dot on the gear.
+  function showAttention() { health.showAttention() }
+  function run(action, packageName) { health.run(action, packageName) }
 
-  property bool statusRead: false
-  onActiveChanged: {
-    if (!active || statusRead) return
-    statusRead = true
-    engine.run(["status"])
-  }
-  onVisibleChanged: if (!visible) plan = null
-
-  // Engine (update channels).
-  property var engines: ({})
-  property var dependencies: null
-  property string channel: "nightly"
-  property var check: null
-  // Diagnostics (dependency report and package installs).
-  property var report: null
-  property var plan: null
-  readonly property bool busy: helper.running || engine.running
-
-  function run(action, packageName) {
-    if (helper.running) return
-    const payload = {action: action}
-    if (action === "plan") { plan = null; payload.package = packageName }
-    if (action === "install") { payload.package = plan.package; plan = null }
-    helper.payload = JSON.stringify(payload)
-    helper.operation = action
-    helper.stdinEnabled = true
-    helper.running = true
-  }
-  Process {
-    id: helper
-    property string payload
-    property string operation
-    command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("../toolbox.py")).replace(/^file:\/\//, ""))]
-    onStarted: { write(payload); payload = ""; stdinEnabled = false }
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        let data
-        try { data = JSON.parse(text) }
-        catch (e) { root.failure(root.catalog.t("tools.invalid")); return }
-        if (data.error) { root.failure(data.error); return }
-        if (helper.operation === "plan") {
-          if (root.visible && diagnosticsSection.expanded) root.plan = data
-          return
-        }
-        if (helper.operation === "install") {
-          root.plan = null
-          Qt.callLater(() => root.run("doctor"))
-          return
-        }
-        if (helper.operation === "doctor") root.report = data
-      }
-    }
-  }
-  JsonCommand {
-    id: engine
-    script: "engine.py"
-    onSuccess: function(data) {
-      if (data.engines) {
-        root.engines = data.engines
-        root.dependencies = data.dependencies || null
-      } else if (request[0] === "check") root.check = data
-      else engine.run(["status"])
-    }
-    onFailure: message => root.failure(message)
-  }
+  onVisibleChanged: if (visible) preferences.refresh()
 
   spacing: Style.space(10)
 
+  // A setting that is on or off: the whole line is the control.
+  component SwitchRow: Item {
+    id: line
+    property string label: ""
+    property bool checked: false
+    property color foreground: Commons.Color.popups.text
+    signal clicked()
+
+    Layout.fillWidth: true
+    implicitHeight: Math.max(content.implicitHeight, Style.spacing.controlHeight)
+    activeFocusOnTab: true
+    Keys.onReturnPressed: line.clicked()
+    Keys.onEnterPressed: line.clicked()
+    Keys.onSpacePressed: line.clicked()
+    Accessible.role: Accessible.CheckBox
+    Accessible.name: label
+    Accessible.checkable: true
+    Accessible.checked: checked
+
+    RowLayout {
+      id: content
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(8)
+      Label {
+        text: line.label
+        color: line.foreground
+        font.pixelSize: Style.font.body
+        wrapMode: Text.Wrap
+        elide: Text.ElideNone
+      }
+      ToggleSwitch {
+        checked: line.checked
+        interactive: false
+        cursorRing: true
+        hasCursor: line.activeFocus || pointer.containsMouse
+        foreground: line.foreground
+      }
+    }
+    MouseArea {
+      id: pointer
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: {
+        line.forceActiveFocus()
+        line.clicked()
+      }
+    }
+  }
+
   Section {
     title: root.catalog.t("settings.general")
+    foreground: root.foreground
     expanded: true
-    Toggle {
-      Layout.fillWidth: true
+    SwitchRow {
       foreground: root.foreground
-      titleSize: Style.font.body
-      label: root.catalog.t("monitorClipboard")
-      description: root.catalog.t("monitorHint")
+      label: root.catalog.t("settings.clipboardOpen")
       checked: root.watchClipboard
       onClicked: root.watchClipboardToggled()
     }
+    // On = the default "when a download finishes" option is "notify".
+    SwitchRow {
+      foreground: root.foreground
+      label: root.catalog.t("settings.notify")
+      checked: root.options.completion === "notify"
+      onClicked: root.optionChanged("completion", checked ? undefined : "notify")
+    }
     RowLayout {
       Layout.fillWidth: true
-      Layout.leftMargin: Style.spacing.rowPaddingX
       spacing: Style.space(8)
-      ColumnLayout {
-        Layout.fillWidth: true
-        spacing: Style.spacing.xs
-        Label { text: root.catalog.t("parallel"); color: root.foreground; font.pixelSize: Style.font.body; font.bold: true }
-        Label { text: root.catalog.t("settings.parallelHint"); color: root.foreground; muted: true; wrapMode: Text.Wrap }
+      Label {
+        text: root.catalog.t("settings.parallel")
+        color: root.foreground
+        font.pixelSize: Style.font.body
       }
       Dropdown {
         id: parallel
@@ -154,6 +153,7 @@ ColumnLayout {
         foreground: root.foreground
         showLabel: false
         options: ["1", "2", "3", "4", "5", "6", "7", "8"]
+        Accessible.name: root.catalog.t("settings.parallel")
         Binding { target: parallel; property: "value"; value: String(root.concurrency) }
         onChanged: value => root.concurrencyChosen(Number(value))
       }
@@ -162,13 +162,17 @@ ColumnLayout {
 
   Section {
     title: root.catalog.t("settings.sites")
-    summary: preferences.hosts.length > 0 ? Commons.I18n.formatNumber(preferences.hosts.length) : ""
+    foreground: root.foreground
+    summary: !preferences.loaded || preferences.hosts.length === 0 ? ""
+      : preferences.hosts.length === 1 ? root.catalog.t("settings.sitesOne")
+      : root.catalog.t("settings.sitesMany").arg(Commons.I18n.formatNumber(preferences.hosts.length))
     // Stays instantiated while collapsed or while another page shows: the
-    // composer's link is resolved against its saved sites.
+    // composer's link is resolved against the remembered sites.
     Preferences {
       id: preferences
       Layout.fillWidth: true
       catalog: root.catalog
+      foreground: root.foreground
       link: root.link
       options: root.options
       // Use this binding's change signal so lookup sees the new host
@@ -183,114 +187,180 @@ ColumnLayout {
     }
   }
 
-  Section {
-    id: engineSection
-    title: root.catalog.t("settings.engine")
-    summary: root.engineMissing ? root.catalog.t("settings.engineMissing")
-      : [root.channelInUse, root.engines[root.channelInUse]?.version || ""].filter(Boolean).join("  ·  ")
-    count: root.engineMissing ? 1 : 0
-    onToggled: expanded => { if (expanded && !engine.running) engine.run(["status"]) }
-    Dropdown {
-      Layout.fillWidth: true
-      foreground: root.foreground
-      options: ["stable", "nightly", "master"]
-      value: root.channel
-      enabled: !root.busy
-      onChanged: value => { root.channel = value; root.check = null }
-    }
-    RowLayout {
-      Layout.fillWidth: true
-      Action { text: root.catalog.t("tools.check"); enabled: !root.busy; onClicked: engine.run(["check", root.channel]) }
-      Action {
-        readonly property bool automatic: !!root.engines[root.channel]?.auto
-        enabled: !root.busy && (!!root.engines[root.channel]?.installed || automatic)
-        text: root.catalog.t("tools.auto") + " · " + (automatic ? root.catalog.t("tools.on") : root.catalog.t("tools.off"))
-        selected: automatic
-        onClicked: engine.run(["auto", root.channel, automatic ? "off" : "on"])
-      }
-      Action { visible: !!root.check; text: root.catalog.t("tools.notes"); onClicked: Qt.openUrlExternally(root.check.notes) }
-      Item { Layout.fillWidth: true }
-      Label { visible: root.busy; Layout.fillWidth: false; text: root.catalog.t("tools.busy"); muted: true }
-    }
-    Label { visible: !!root.check; text: root.check?.available ? root.catalog.t("tools.new") : root.catalog.t("tools.current") }
-    Label { text: root.catalog.t("tools.updateHint"); wrapMode: Text.Wrap; muted: true }
+  Health {
+    id: health
+    catalog: root.catalog
+    foreground: root.foreground
+    options: root.options
+    active: root.active
+    shown: root.visible
+    onFailure: message => root.failure(message)
+    onOptionChanged: (key, value) => root.optionChanged(key, value)
   }
 
   Section {
-    id: diagnosticsSection
-    title: root.catalog.t("settings.diagnostics")
-    summary: root.programMissing ? root.catalog.t("settings.programMissing") : ""
-    count: root.programMissing ? 1 : 0
-    onToggled: expanded => {
-      if (expanded && !root.report) root.run("doctor")
-      if (!expanded) root.plan = null
+    title: root.catalog.t("settings.stats")
+    foreground: root.foreground
+    // The summary is about this week, so it shows for the 7-day report only.
+    summary: {
+      const count = preferences.counts.completed || 0
+      if (preferences.days !== 7 || !preferences.report.total || count === 0) return ""
+      return count === 1 ? root.catalog.t("settings.weekOne")
+        : root.catalog.t("settings.weekMany").arg(Commons.I18n.formatNumber(count))
     }
     RowLayout {
       Layout.fillWidth: true
-      Action { text: root.catalog.t("tools.scan"); enabled: !root.busy; onClicked: root.run("doctor") }
-      Item { Layout.fillWidth: true }
-      Label { visible: root.busy; Layout.fillWidth: false; text: root.catalog.t("tools.busy"); muted: true }
+      spacing: Style.space(8)
+      Label { text: preferences.trKey("report"); color: root.foreground; font.bold: true }
+      Segmented {
+        value: String(preferences.days)
+        items: [7, 30, 90].map(count => ({value: String(count), label: preferences.trKey("days").arg(preferences.number(count))}))
+        Accessible.name: preferences.trKey("period")
+        onChanged: value => preferences.setDays(Number(value))
+      }
     }
-    Label { text: root.catalog.t("tools.need"); wrapMode: Text.Wrap; muted: true }
+    // The line that used to sit above the history list.
     Label {
-      visible: !!root.report
-      text: ["yt-dlp " + (root.report?.engines.system.version || "—"),
-        "EJS " + (root.report?.engines.system.ejs || "—"), root.report?.engines.system.javascript || ""].join("  ·  ")
+      visible: (preferences.totals?.total || 0) > 0
+      color: root.foreground
+      wrapMode: Text.Wrap
+      text: preferences.trKey("allTime").arg(preferences.number(preferences.totals?.counts?.completed || 0))
+        .arg(preferences.number(preferences.totals?.counts?.failed || 0))
+        .arg(preferences.number((preferences.totals?.output_bytes || 0) / 1048576, 1))
+    }
+    Label {
+      visible: !preferences.reporting && !preferences.report.total
+      color: root.foreground
+      muted: true
+      text: preferences.trKey("noJobs")
     }
     ColumnLayout {
       Layout.fillWidth: true
-      visible: !!root.plan
-      Label { text: root.catalog.t("tools.packagePrompt").arg(root.plan?.package || ""); wrapMode: Text.Wrap }
-      Label { text: root.plan?.packages || ""; wrapMode: Text.WrapAnywhere }
-      Label { text: root.plan?.command || ""; wrapMode: Text.WrapAnywhere; opacity: 0.75 }
+      visible: !!preferences.report.total
+      spacing: Style.space(5)
+      Label {
+        color: root.foreground
+        text: preferences.trKey("results").arg(preferences.number(preferences.counts.completed || 0))
+          .arg(preferences.number(preferences.counts.failed || 0)).arg(preferences.number(preferences.counts.cancelled || 0))
+        wrapMode: Text.Wrap
+      }
+      Label {
+        visible: preferences.attempts > 0
+        color: root.foreground
+        text: preferences.trKey("performance")
+          .arg(preferences.number(100 * (preferences.counts.completed || 0) / Math.max(1, preferences.attempts), 1))
+          .arg(preferences.number((preferences.report.average || 0) / 60, 1))
+          .arg(preferences.number((preferences.report.bytes || 0) / 1048576, 1))
+        wrapMode: Text.Wrap
+      }
       RowLayout {
-        Action { text: root.catalog.t("tools.authorize"); enabled: !root.busy; onClicked: root.run("install") }
-        Action { text: root.catalog.t("cancel"); enabled: !root.busy; onClicked: root.plan = null }
-      }
-    }
-    Repeater {
-      model: root.report?.packages || []
-      delegate: RowLayout {
-        id: programRow
-        required property var modelData
         Layout.fillWidth: true
-        Label { text: programRow.modelData.program }
-        Label {
-          visible: programRow.modelData.found
-          Layout.fillWidth: false
-          text: root.catalog.t("tools.found")
-          muted: true
-        }
-        Badge {
-          visible: !programRow.modelData.found
-          tone: "urgent"
-          text: root.catalog.t("tools.missing")
-        }
-        Action {
-          text: root.catalog.t("advanced.install")
-          visible: !programRow.modelData.found
-          enabled: !root.busy
-          onClicked: root.run("plan", programRow.modelData.package)
+        Layout.preferredHeight: Style.space(44)
+        spacing: Style.space(1)
+        Repeater {
+          model: preferences.report.daily || []
+          delegate: Rectangle {
+            required property int modelData
+            Layout.fillWidth: true
+            Layout.alignment: Qt.AlignBottom
+            Layout.preferredHeight: Math.max(1, Style.space(44) * modelData / Math.max(1, preferences.peak))
+            color: root.foreground
+            opacity: modelData ? 0.8 : 0.2
+          }
         }
       }
+      Label {
+        color: root.foreground
+        muted: true
+        text: preferences.trKey("daily").arg(preferences.report.first || "").arg(preferences.report.last || "")
+          .arg(preferences.number(preferences.peak))
+        wrapMode: Text.Wrap
+      }
+      Repeater {
+        model: preferences.report.modes || []
+        delegate: RowLayout {
+          id: modeRow
+          required property var modelData
+          Layout.fillWidth: true
+          Label { text: preferences.catalog.t(modeRow.modelData[0]); color: root.foreground }
+          Label {
+            text: preferences.number(modeRow.modelData[1])
+            color: root.foreground
+            horizontalAlignment: Text.AlignRight
+          }
+        }
+      }
+      Label { text: preferences.trKey("explain"); color: root.foreground; wrapMode: Text.Wrap; muted: true }
+    }
+
+    PanelSeparator { Layout.fillWidth: true; foreground: root.foreground }
+
+    Label { text: preferences.trKey("transfer"); color: root.foreground; font.bold: true }
+    Label { text: preferences.trKey("transferHint"); color: root.foreground; wrapMode: Text.Wrap; muted: true }
+    TextField {
+      id: file
+      Layout.fillWidth: true
+      foreground: root.foreground
+      maximumLength: 2048
+      placeholderText: preferences.trKey("file")
+      enabled: !preferences.transferring
+      onTextChanged: preferences.setTransferPath(text)
+    }
+    RowLayout {
+      Layout.fillWidth: true
+      spacing: Style.space(6)
+      enabled: !!preferences.transferPath && !preferences.transferring
+      Action {
+        text: preferences.trKey("export")
+        onClicked: preferences.exportBackup()
+      }
+      // Preview first; the filled "Import" appears only for a previewed file.
+      Action {
+        visible: !preferences.confirming
+        text: preferences.trKey("import")
+        onClicked: preferences.previewBackup()
+      }
+      Action {
+        visible: preferences.confirming
+        primary: true
+        text: preferences.trKey("apply")
+        onClicked: preferences.importBackup()
+      }
+      Action {
+        visible: preferences.confirming
+        text: preferences.catalog.t("cancel")
+        onClicked: preferences.cancelImport()
+      }
+      Item { Layout.fillWidth: true }
+    }
+    Label {
+      visible: !!text
+      text: preferences.transferMessage
+      color: root.foreground
+      wrapMode: Text.Wrap
     }
   }
 
   Section {
     title: root.catalog.t("settings.about")
-    summary: manifest.version ? root.catalog.t("settings.version").arg(manifest.version) : ""
+    foreground: root.foreground
+    summary: manifest.version ? root.catalog.t("settings.versionShort").arg(manifest.version) : ""
+    // The version shown is the one in the plugin's own manifest.
     FileView {
       id: manifest
       readonly property string version: {
-        try { return String(JSON.parse(text()).version || "") } catch (e) { return "" }
+        try { return String(JSON.parse(text()).version || "").slice(0, 32) } catch (e) { return "" }
       }
       path: decodeURIComponent(String(Qt.resolvedUrl("../manifest.json")).replace(/^file:\/\//, ""))
       blockLoading: true
     }
     RowLayout {
       Layout.fillWidth: true
+      spacing: Style.space(8)
       Label {
-        text: manifest.version ? "yt-dlp Advanced  ·  " + root.catalog.t("settings.version").arg(manifest.version) : "yt-dlp Advanced"
+        color: root.foreground
+        text: root.catalog.t("settings.aboutLine")
+          .arg(manifest.version ? root.catalog.t("settings.versionShort").arg(manifest.version) : "")
       }
       Action {
         iconText: "\u{F03CC}"

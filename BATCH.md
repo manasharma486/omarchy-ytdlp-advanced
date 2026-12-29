@@ -1,5 +1,7 @@
 # Bulk downloads and history
 
+In the panel, paste several links at once into the link field, or type the path of a `.txt` file of links. A card lists the links, marks duplicates and invalid lines, shows the free space, and the Download button queues the new ones. Signed-in or custom network options must be confirmed in the card before anything is previewed or queued.
+
 Run from the plugin directory. Put one HTTP or HTTPS URL on each line in a UTF-8 text file. Blank lines and lines beginning with `#` are ignored. A batch accepts up to 500 links and 1 MiB of text.
 
 ```sh

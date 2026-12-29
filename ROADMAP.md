@@ -1,10 +1,9 @@
-# Next feature release · v4.3.0
+# Roadmap
 
-## Connect Spotify
+## Connect Spotify: cancelled
 
-Planned for Tools → Spotify. Let users sign in through their browser and import a playlist they own without copying an access token or client secret.
+Signing in to Spotify from the panel (authorization code flow with PKCE, planned for v4.3.0) will not be built, and the existing import through Spotify API credentials was removed in v4.3.0.
 
-- Use Spotify authorization code flow with PKCE and a registered loopback redirect. Validate state and handle denied consent, timeouts and expired sessions.
-- Request only the playlist read permissions needed for the selected import. Show which account is connected and provide Disconnect. Keep refresh tokens in the system keyring, with a session-only fallback. Keep secrets out of logs and exports.
-- Verify Spotify app access and distribution eligibility before promising sign-in for everyone. Explain account restrictions and keep CSV import available if access is unavailable.
-- Test a public and a private playlist, reconnect, cancellation, and offline import. Preserve track order and duplicates. Import metadata only.
+The decision: nobody should have to hand credentials to this plugin to get a track list. A playlist is imported from a file instead, either a CSV saved by Exportify in your browser or your own CSV or JSON. The plugin makes no request to Spotify and stores no Spotify sign-in. See [SPOTIFY.md](SPOTIFY.md).
+
+Nothing else is planned here yet.

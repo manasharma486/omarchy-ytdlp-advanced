@@ -1,9 +1,11 @@
-"""Spotify Import: playlist metadata in, reviewed YouTube Music links out.
+"""Spotify Import: a playlist's exported track list in, reviewed YouTube Music links out.
 
 One JSON request on standard input, NDJSON events on standard output. This tool reads
-track titles, artists, durations and Spotify IDs, searches song metadata and writes link
-lists. It never retrieves recordings and never hands anything to the download queue.
-The "exports" action only lists playlist CSV files at the top level of the download folder.
+track titles, artists, durations and Spotify IDs from a local CSV or JSON file, searches
+song metadata on YouTube Music when a request allows it and writes link lists. It never
+contacts Spotify, asks for no sign-in, never retrieves recordings and never hands
+anything to the download queue. The "exports" action only lists playlist CSV files at the
+top level of the download folder and of the extra folders a request names.
 """
 import csv
 import errno
@@ -32,7 +34,8 @@ PANEL_LIMIT = 512 * 1024
 EXPORT_PREFIX = 64 * 1024  # bytes read to recognise a playlist export by its header
 EXPORT_SCAN = 50           # most recently modified CSV files examined
 EXPORT_LIMIT = 5           # exports returned
-EXPORT_BYTES = 4 * spotify.MAX_FILE  # read in full per listing, over all recognised files
+EXPORT_BYTES = 4 * spotify.MAX_FILE  # read in full per folder, over all recognised files
+EXPORT_FOLDERS = 4         # extra folders one listing may name
 VERSION = 1
 SAVE_EVERY = 20       # results
 SAVE_SECONDS = 3.0
@@ -46,6 +49,8 @@ SESSION_ID = re.compile(r"[0-9a-f]{16}")
 VIDEO_ID = re.compile(r"[0-9A-Za-z_-]{11}")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 USER_DIR = re.compile(r'XDG_DOWNLOAD_DIR\s*=\s*"(.*)"')
+LINK_SOURCE = ("Spotify links are not read: nothing here contacts Spotify. Export the playlist as a CSV file, "
+               "for example with Exportify (https://exportify.app/), and import that file.")
 ERRORS = (ValueError, TypeError, AttributeError, KeyError, IndexError, OSError, ImportError,
           sqlite3.Error, RecursionError)
 
@@ -290,9 +295,7 @@ def status(request, emit, cancelled):
         sessions.append({"id": session["id"], "name": session["name"], "count": len(session["rows"]),
                          "matched": counts(session["rows"])["matched"], "updated": session["updated"]})
     sessions.sort(key=lambda item: item["updated"], reverse=True)
-    credentials = spotify.credentials_from_env()
-    kind = "token" if credentials.get("token") else "client" if credentials.get("client_id") else "none"
-    return {"ytmusicapi": bool(ytmusic.available()), "credentials": kind, "sessions": sessions}
+    return {"ytmusicapi": bool(ytmusic.available()), "sessions": sessions}
 
 
 def import_(request, emit, cancelled):
@@ -300,28 +303,18 @@ def import_(request, emit, cancelled):
         raise ValueError("Confirm that this is your own playlist before importing")
     source = request["source"]
     kind, value = source["kind"], source["value"]
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("Enter a Spotify link or choose an exported file")
     if kind == "url":
-        if request.get("network") is not True:
-            raise ValueError("Network access is not enabled. Allow it to read the playlist from Spotify, "
-                             "or import an exported CSV or JSON file offline instead.")
-        try:
-            data = spotify.fetch(value.strip(), request.get("credentials") or None, cancelled,
-                                 lambda done, total: emit({"event": "progress", "done": done, "total": total}))
-        except getattr(spotify, "Cancelled", ()):
-            raise Cancelled() from None
-        identity = f"{data['kind']}:{data['id']}"
-        value = f"https://open.spotify.com/{data['kind']}/{data['id']}"  # no share tokens or query strings
-    elif kind == "file":
-        path = Path(value).expanduser()
-        if not path.is_absolute():
-            raise ValueError("Use an absolute path")
-        data = spotify.read_file(path)  # does not follow a link in the last component
-        path = path.resolve()            # stable identity across edits of the same file
-        identity, value = f"file:{path}", str(path)
-    else:
+        raise ValueError(LINK_SOURCE)
+    if kind != "file":
         raise ValueError("Unknown source")
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Choose an exported CSV or JSON file")
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ValueError("Use an absolute path")
+    data = spotify.read_file(path)  # does not follow a link in the last component
+    path = path.resolve()            # stable identity across edits of the same file
+    identity, value = f"file:{path}", str(path)
     tracks = [clean_track(track) for track in data["tracks"] if isinstance(track, dict)]
     tracks = [track for track in tracks if track["title"]]
     if not tracks:  # a failed or empty read never replaces a saved playlist
@@ -618,31 +611,59 @@ def read_export(folder, name, room=None):
     return {"modified": int(info.st_mtime), "tracks": len(tracks)}
 
 
-def exports(request, emit, cancelled):
-    """Playlist CSV exports at the top level of the download folder, newest first. No network."""
-    since = request.get("since", 0)
-    if isinstance(since, bool) or not isinstance(since, (int, float)) or not 0 <= since < 1e12:
-        raise ValueError("since must be a time in seconds")
-    path = os.path.realpath(download_dir())
+def scan_folders(request):
+    """Real paths to list, in order and without repeats: the download folder, then the request's
+    "folders". The download folder may be missing; a named folder has to be an existing directory."""
+    extra = request.get("folders", [])
+    if not isinstance(extra, list) or len(extra) > EXPORT_FOLDERS:
+        raise ValueError(f"folders must be a list of at most {EXPORT_FOLDERS} absolute paths")
+    paths = [os.path.realpath(download_dir())]
+    for value in extra:
+        if (not isinstance(value, str) or not os.path.isabs(value) or text(value, 4096) != value
+                or ".." in value.split("/")):
+            raise ValueError("Each folder must be an absolute path without \"..\"")
+        path = os.path.realpath(value)
+        if not os.path.isdir(path):
+            raise ValueError(f"Not an existing folder: {value}")
+        if path not in paths:
+            paths.append(path)
+    return paths
+
+
+def folder_exports(path, since, cancelled):
+    """Up to EXPORT_LIMIT (mtime_ns, entry) of one folder, newest first, within its own scan and byte bounds."""
     found = []
     room = [EXPORT_BYTES]
     try:
         folder = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
-        return {"folder": text(path, 4096), "exports": found}  # no download folder yet: nothing to list
+        return found  # no such folder (yet): nothing to list
     try:
-        for _, name in heapq.nlargest(EXPORT_SCAN, recent_csv(folder, since, cancelled)):
+        for modified, name in heapq.nlargest(EXPORT_SCAN, recent_csv(folder, since, cancelled)):
             if cancelled():
                 raise Cancelled()
             full = os.path.join(path, name)
             entry = read_export(folder, name, room) if text(full, 4096) == full else None
             if entry:
-                found.append({"path": full, "name": name, **entry})
+                found.append((modified, {"path": full, "name": name, "folder": path, **entry}))
                 if len(found) >= EXPORT_LIMIT:
                     break
     finally:
         os.close(folder)
-    return {"folder": text(path, 4096), "exports": found}
+    return found
+
+
+def exports(request, emit, cancelled):
+    """Playlist CSV exports at the top level of the download folder and of up to EXPORT_FOLDERS
+    folders named in "folders", merged newest first. No network."""
+    since = request.get("since", 0)
+    if isinstance(since, bool) or not isinstance(since, (int, float)) or not 0 <= since < 1e12:
+        raise ValueError("since must be a time in seconds")
+    paths = scan_folders(request)
+    found = [item for path in paths for item in folder_exports(path, since, cancelled)]
+    found.sort(key=lambda item: item[0], reverse=True)  # stable: on a tie the download folder comes first
+    return {"folder": text(paths[0], 4096), "folders": paths,
+            "exports": [entry for _, entry in found[:EXPORT_LIMIT]]}
 
 
 ACTIONS = {"status": status, "import": import_, "show": show, "match": match, "select": select, "export": export,
@@ -651,21 +672,8 @@ ACTIONS = {"status": status, "import": import_, "show": show, "match": match, "s
 
 # ---- protocol ------------------------------------------------------------------------
 
-def secrets(value):
-    if isinstance(value, dict):
-        return [item for child in value.values() for item in secrets(child)]
-    if isinstance(value, list):
-        return [item for child in value for item in secrets(child)]
-    return [value] if isinstance(value, str) and len(value) >= 4 else []
-
-
-def scrub(message, request):
-    """Error text without credential values from the request or the environment."""
-    hidden = secrets(request.get("credentials")) if isinstance(request, dict) else []
-    hidden += [os.environ.get(name, "") for name in
-               ("SPOTIFY_ACCESS_TOKEN", "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET")]
-    for secret in sorted(filter(None, hidden), key=len, reverse=True):
-        message = message.replace(secret, "***")
+def plain(message):
+    """Error text for one output line: no control characters, at most 400 characters."""
     return CONTROL.sub(" ", message)[:400]
 
 
@@ -683,9 +691,9 @@ def run(request, emit, cancelled=lambda: False):
         emit({"event": "cancelled", **stop.details})
         return 0
     except KeyError as exc:
-        emit({"event": "error", "error": scrub(f"Missing field: {exc.args[0] if exc.args else ''}", request)})
+        emit({"event": "error", "error": plain(f"Missing field: {exc.args[0] if exc.args else ''}")})
     except ERRORS as exc:
-        emit({"event": "error", "error": scrub(str(exc) or type(exc).__name__, request)})
+        emit({"event": "error", "error": plain(str(exc) or type(exc).__name__)})
     return 1
 
 
@@ -710,7 +718,7 @@ def main():
             raise ValueError("Request too large")
         request = json.loads(raw)
     except (ValueError, RecursionError) as exc:
-        emit({"event": "error", "error": scrub(str(exc) if "large" in str(exc) else "Invalid request", None)})
+        emit({"event": "error", "error": str(exc) if "large" in str(exc) else "Invalid request"})
         return 1
     return run(request, emit, stop.is_set)
 

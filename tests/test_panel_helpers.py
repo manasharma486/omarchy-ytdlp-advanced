@@ -27,10 +27,12 @@ class PanelHelpers(unittest.TestCase):
             [sys.executable, "-I", "-S", ROOT / "json_command.py", "--paste"],
             env={"HOME": str(self.home), "PATH": str(self.home)}, timeout=6)
 
-    def test_manual_paste_passes_only_one_complete_http_link(self):
+    def test_manual_paste_passes_only_complete_http_links(self):
         link = "https://example.invalid/clip?t=1&x=2"
         self.assertEqual(self.paste(f"print('  {link}  ')"), link.encode())
-        for body in (f"print('{link}'); print('{link}')", "print('https://name:secret@example.invalid')",
+        # Several links come back one per line: the composer turns them into a batch.
+        self.assertEqual(self.paste(f"print('{link}'); print('{link}/b')"), f"{link}\n{link}/b".encode())
+        for body in (f"print('{link}'); print('not a link')", "print('https://name:secret@example.invalid')",
                      "print('http://example.invalid:0')", "print('file:///etc/passwd')",
                      "print('https://example.invalid/' + 'x' * 8192)",
                      f"print('{link}'); sys.exit(1)", "os.write(1, b'\\xff')",
@@ -58,8 +60,13 @@ class PanelHelpers(unittest.TestCase):
     def test_qml_helpers_are_supervised(self):
         panel = (ROOT / "omarchy/Panel.qml").read_text()
         folders = (ROOT / "omarchy/FolderField.qml").read_text()
-        self.assertNotIn('command: ["wl-paste"', panel)
+        for file in (ROOT / "omarchy").glob("*.qml"):
+            with self.subTest(file=file.name):
+                self.assertNotIn("wl-paste", file.read_text())
         self.assertIn('"--paste"', panel)
+        # What the helper returns is still checked link by link and capped before it is used.
+        self.assertIn("link.length <= 8192", panel)
+        self.assertIn(".slice(0, 200)", panel)
         self.assertIn('"main.py", "inspect"', panel)
         self.assertIn('Qt.resolvedUrl("../json_command.py")', folders)
         self.assertIn('"main.py", "folders"', folders)

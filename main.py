@@ -26,13 +26,15 @@ def parse_args():
     listing.add_argument("--limit", type=int, default=20)
     listing.add_argument("--section", choices=("all", "queue", "history"), default="all")
     listing.add_argument("--search", default="")
-    for name in ("worker", "stats", "clear", "default-dest"):
+    for name in ("worker", "stats", "clear", "clear-queue", "default-dest"):
         commands.add_parser(name)
-    for name in ("pause", "resume", "retry", "cancel", "remove", "open", "folder", "move"):
-        action = commands.add_parser(name)
+    for name in ("pause", "resume", "retry", "cancel", "remove", "take", "open", "folder", "move"):
+        action = commands.add_parser(name, allow_abbrev=False)
         action.add_argument("job_id")
         if name == "move":
             action.add_argument("direction", help="up, down or zero-based queued index")
+        if name == "retry":
+            action.add_argument("--options", help="JSON object merged into the stored options; null removes")
     for name in ("add", "inspect", "settings"):
         action = commands.add_parser(name, allow_abbrev=False)
         if name != "settings":
@@ -40,7 +42,7 @@ def parse_args():
         action.add_argument("--options", default="{}")
     commands.add_parser("folders").add_argument("prefix")
     args = vars(parser.parse_args())
-    if "options" in args:
+    if args.get("options") is not None:
         options = json.loads(args["options"])
         if not isinstance(options, dict):
             raise ValueError("Options must be a JSON object")
@@ -168,6 +170,11 @@ def run(command, **kwargs):
         return {"dest": default_dest()}
     if command == "add" and kwargs["options"].get("dest", "") == "":
         kwargs["options"]["dest"] = default_dest()
+    if command == "retry":
+        if kwargs.get("options") is None:
+            kwargs.pop("options", None)
+        elif kwargs["options"].get("dest", None) == "":
+            kwargs["options"]["dest"] = default_dest()
     if command == "folders":
         return folders(**kwargs)
     if command == "inspect":
@@ -188,6 +195,9 @@ def run(command, **kwargs):
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return {"path": str(target)}
     result = dispatch(command, **kwargs)
+    if command == "take":
+        # The composer needs the exact link and options, never a summary.
+        return result if len(json.dumps(result)) <= 128 * 1024 else dict(result, paths=[])
     if isinstance(result, dict) and "id" in result and len(json.dumps(result)) > 128 * 1024:
         from jobs import _summary
         return dict(_summary(result), summary=True)

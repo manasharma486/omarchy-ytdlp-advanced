@@ -5,11 +5,24 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
+// Remembered sites, plus the state behind Statistics & backup.
+//
+// This item is the body of Settings → Remembered sites and must stay
+// instantiated while hidden: `lookup(link)` resolves the saved settings of the
+// composer's link, and the panel holds a download back until it has answered
+// (`resolving`, `loaded`, `selectedHost`, `applyOptions`).
+//
+// SettingsView draws Settings → Statistics & backup from this same instance
+// (report, totals and the backup functions).
+//
+// Nothing runs at load. `refresh()` reads the sites and the report, `lookup()`
+// reads the sites once for the first link with a host.
 ColumnLayout {
   id: prefs
   required property var catalog
   required property string link
   required property var options
+  property color foreground: Commons.Color.popups.text
   signal failure(string message)
   signal applyOptions(var values)
   signal presetsChanged()
@@ -17,17 +30,27 @@ ColumnLayout {
   property bool loaded: false
   property string selectedHost: ""
   property string appliedHost: ""
+  // Result of the last site action, shown under the list.
   property string message: ""
+  // Statistics.
   property int days: 7
   property var report: ({})
+  // Reply of `extras.py stats`: every job still in the list, not only a period.
+  property var totals: null
+  // Backup.
+  property string transferPath: ""
   property bool confirming: false
   property string digest: ""
+  property string transferMessage: ""
+  readonly property bool transferring: transfer.running
+  readonly property bool reporting: stats.running
   readonly property bool resolving: !!selectedHost && !loaded && library.running
+  readonly property bool saving: library.running
   readonly property var hosts: Object.keys(sites).sort()
   readonly property var counts: report.counts || ({})
   readonly property int attempts: (counts.completed || 0) + (counts.failed || 0)
   readonly property int peak: Math.max(0, ...(report.daily || []))
-  spacing: Style.space(8)
+  spacing: Style.space(6)
 
   function trKey(key) { return catalog.t("prefs." + key) }
   function number(value, decimals) { return Commons.I18n.formatNumber(value, decimals || 0) }
@@ -71,12 +94,52 @@ ColumnLayout {
     else if (!library.running) library.run(["sites"])
   }
 
+  // "Apply now" on a row: use that site's settings for the link in the composer,
+  // until a link from another site replaces them.
+  function applySite(host) {
+    if (!hosts.includes(host)) return
+    appliedHost = host
+    applyOptions(Object.assign({}, sites[host]))
+  }
+  function remember() {
+    if (selectedHost && !library.running) library.run(["set", selectedHost, JSON.stringify(portable())])
+  }
+  function forgetSite(host) {
+    if (!library.running) library.run(["forget", host])
+  }
+
+  // Called when the Settings page shows.
   function refresh() {
     if (!library.running) library.run(["sites"])
     stats.run(["report", String(days)])
+    if (!overall.running) overall.run(["stats"])
   }
-  onVisibleChanged: if (visible) Qt.callLater(refresh)
-  Component.onCompleted: if (visible) Qt.callLater(refresh)
+  function setDays(value) {
+    days = value
+    stats.run(["report", String(value)])
+  }
+
+  function setTransferPath(text) {
+    transferPath = text.trim()
+    confirming = false
+    transferMessage = ""
+  }
+  function exportBackup() {
+    if (transferPath && !transfer.running) transfer.run(["export", transferPath])
+  }
+  // Import is two steps: a preview that changes nothing, then the import of
+  // exactly the previewed content (its digest).
+  function previewBackup() {
+    if (transferPath && !transfer.running) transfer.run(["preview", transferPath])
+  }
+  function cancelImport() {
+    confirming = false
+    transferMessage = ""
+  }
+  function importBackup() {
+    if (transferPath && confirming && digest && !transfer.running)
+      transfer.run(["import", transferPath, "--expected", digest])
+  }
 
   JsonCommand {
     id: library
@@ -95,7 +158,7 @@ ColumnLayout {
     id: transfer
     script: "preferences.py"
     onSuccess: function(result) {
-      if (request[1] !== file.text.trim()) return
+      if (request[1] !== prefs.transferPath) return
       const action = request[0]
       prefs.confirming = action === "preview"
       prefs.digest = result.digest || ""
@@ -103,7 +166,7 @@ ColumnLayout {
         .arg(prefs.number(result.presets)).arg(prefs.number(result.sites))
       if (prefs.confirming) text = text.arg(prefs.number(result.skipped))
       if (action === "export") text = text.arg(prefs.number(result.omitted))
-      prefs.message = text
+      prefs.transferMessage = text
       if (action === "import") {
         library.run(["sites"])
         prefs.presetsChanged()
@@ -120,121 +183,76 @@ ColumnLayout {
     onSuccess: result => { if (Number(request[1]) === prefs.days) prefs.report = result }
     onFailure: message => prefs.failure(message)
   }
+  JsonCommand {
+    id: overall
+    script: "extras.py"
+    onSuccess: result => prefs.totals = result
+    onFailure: message => prefs.failure(message)
+  }
 
+  Label { text: prefs.trKey("hint"); color: prefs.foreground; wrapMode: Text.Wrap; muted: true }
+  // Add: the site of the link that is in the composer.
   RowLayout {
     Layout.fillWidth: true
-    Label { text: prefs.trKey("sites"); font.bold: true }
-    Action {
-      enabled: !!prefs.selectedHost && !library.running
-      text: prefs.selectedHost ? prefs.trKey("set").arg(prefs.selectedHost) : prefs.trKey("missing")
-      Layout.maximumWidth: Style.space(320)
-      onClicked: library.run(["set", prefs.selectedHost, JSON.stringify(prefs.portable())])
+    Label {
+      visible: !prefs.selectedHost
+      color: prefs.foreground
+      muted: true
+      wrapMode: Text.Wrap
+      text: prefs.trKey("missing")
     }
+    Action {
+      visible: !!prefs.selectedHost
+      Layout.maximumWidth: Style.space(420)
+      enabled: !prefs.saving
+      iconText: "\u{F0415}"
+      iconSize: Style.font.body
+      text: prefs.trKey("set").arg(prefs.selectedHost)
+      onClicked: prefs.remember()
+    }
+    Item { visible: !!prefs.selectedHost; Layout.fillWidth: true }
   }
-  Label { text: prefs.trKey("hint"); wrapMode: Text.Wrap; opacity: 0.75 }
+  Label {
+    visible: prefs.loaded && prefs.hosts.length === 0
+    color: prefs.foreground
+    muted: true
+    text: prefs.trKey("none")
+  }
   Repeater {
     model: prefs.hosts
     delegate: RowLayout {
       id: site
       required property string modelData
+      readonly property bool applied: prefs.appliedHost === site.modelData
       Layout.fillWidth: true
-      Label { text: site.modelData; font.bold: prefs.appliedHost === site.modelData }
-      Label { text: prefs.catalog.t(prefs.sites[site.modelData]?.mode || "video") }
+      spacing: Style.space(8)
+      Label {
+        Layout.fillWidth: false
+        Layout.maximumWidth: Style.space(260)
+        text: site.modelData
+        color: prefs.foreground
+        font.bold: true
+      }
+      Label {
+        color: prefs.foreground
+        muted: true
+        text: prefs.catalog.t(prefs.sites[site.modelData]?.mode || "video")
+      }
+      Badge { visible: site.applied; tone: "accent"; text: prefs.trKey("applied") }
       Action {
-        text: prefs.catalog.t("forget")
-        enabled: !library.running
-        onClicked: library.run(["forget", site.modelData])
+        visible: !site.applied
+        text: prefs.trKey("use")
+        onClicked: prefs.applySite(site.modelData)
+      }
+      IconAction {
+        iconText: "\u{F0156}"
+        tooltipText: prefs.trKey("forgetSite").arg(site.modelData)
+        destructive: true
+        enabled: !prefs.saving
+        onClicked: prefs.forgetSite(site.modelData)
       }
     }
   }
-  PanelSeparator { Layout.fillWidth: true }
-  Label { text: prefs.trKey("transfer"); font.bold: true }
-  Label { text: prefs.trKey("transferHint"); wrapMode: Text.Wrap; opacity: 0.75 }
-  TextField {
-    id: file
-    Layout.fillWidth: true
-    maximumLength: 2048
-    placeholderText: prefs.trKey("file")
-    enabled: !transfer.running
-    onTextChanged: { prefs.confirming = false; prefs.message = "" }
-  }
-  RowLayout {
-    Layout.fillWidth: true
-    enabled: !!file.text.trim() && !transfer.running
-    Action {
-      text: prefs.trKey("export")
-      onClicked: transfer.run(["export", file.text.trim()])
-    }
-    Action {
-      text: prefs.trKey(prefs.confirming ? "apply" : "import")
-      onClicked: transfer.run(prefs.confirming ? ["import", file.text.trim(), "--expected", prefs.digest] : ["preview", file.text.trim()])
-    }
-  }
-  Label { visible: !!text; text: prefs.message; wrapMode: Text.Wrap }
-  PanelSeparator { Layout.fillWidth: true }
-  RowLayout {
-    Layout.fillWidth: true
-    Label { text: prefs.trKey("report"); font.bold: true }
-    Repeater {
-      model: [7, 30, 90]
-      delegate: Action {
-        required property int modelData
-        text: prefs.trKey("days").arg(prefs.number(modelData))
-        selected: prefs.days === modelData
-        onClicked: {
-          prefs.days = modelData
-          stats.run(["report", String(modelData)])
-        }
-      }
-    }
-    Action { text: prefs.trKey("refresh"); onClicked: prefs.refresh() }
-  }
-  Label { visible: !stats.running && !prefs.report.total; text: prefs.trKey("noJobs") }
-  ColumnLayout {
-    Layout.fillWidth: true
-    visible: !!prefs.report.total
-    spacing: Style.space(5)
-    Label {
-      text: prefs.trKey("results").arg(prefs.number(prefs.counts.completed || 0))
-        .arg(prefs.number(prefs.counts.failed || 0)).arg(prefs.number(prefs.counts.cancelled || 0))
-      wrapMode: Text.Wrap
-    }
-    Label {
-      visible: prefs.attempts > 0
-      text: prefs.trKey("performance").arg(prefs.number(100 * (prefs.counts.completed || 0) / Math.max(1, prefs.attempts), 1))
-        .arg(prefs.number((prefs.report.average || 0) / 60, 1)).arg(prefs.number((prefs.report.bytes || 0) / 1048576, 1))
-      wrapMode: Text.Wrap
-    }
-    RowLayout {
-      Layout.fillWidth: true
-      Layout.preferredHeight: Style.space(44)
-      spacing: Style.space(1)
-      Repeater {
-        model: prefs.report.daily || []
-        delegate: Rectangle {
-          required property int modelData
-          Layout.fillWidth: true
-          Layout.alignment: Qt.AlignBottom
-          Layout.preferredHeight: Math.max(1, Style.space(44) * modelData / Math.max(1, prefs.peak))
-          color: Commons.Color.popups.text
-          opacity: modelData ? 0.8 : 0.2
-        }
-      }
-    }
-    Label {
-      text: prefs.trKey("daily").arg(prefs.report.first || "").arg(prefs.report.last || "").arg(prefs.number(prefs.peak))
-      wrapMode: Text.Wrap
-    }
-    Repeater {
-      model: prefs.report.modes || []
-      delegate: RowLayout {
-        id: modeRow
-        required property var modelData
-        Layout.fillWidth: true
-        Label { text: prefs.catalog.t(modeRow.modelData[0]) }
-        Label { text: prefs.number(modeRow.modelData[1]); horizontalAlignment: Text.AlignRight }
-      }
-    }
-    Label { text: prefs.trKey("explain"); wrapMode: Text.Wrap; opacity: 0.75 }
-  }
+  Label { visible: !!text; text: prefs.message; color: prefs.foreground; wrapMode: Text.Wrap; muted: true }
+
 }

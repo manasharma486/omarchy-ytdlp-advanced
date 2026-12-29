@@ -4,7 +4,7 @@ import qs.Commons
 import qs.Commons as Commons
 
 // Bordered block. With `interactive` it is one big button (hover, focus,
-// Enter/Space, `clicked`): the Tools hub's cards. Without, it is a quiet frame
+// Enter/Space, `clicked`); nothing uses that at present. Without, it is a quiet frame
 // for content placed inside it, such as the inspect preview.
 Rectangle {
   id: card

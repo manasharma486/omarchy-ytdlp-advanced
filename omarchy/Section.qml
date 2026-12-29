@@ -13,6 +13,8 @@ Rectangle {
   id: section
   property string title: ""
   property string summary: ""
+  // "" = the muted summary; "warning" draws it in the theme's caution colour.
+  property string summaryTone: ""
   property int count: 0
   property bool expanded: false
   property bool collapsible: true
@@ -100,8 +102,8 @@ Rectangle {
         }
         Label {
           text: section.summary
-          color: section.foreground
-          muted: true
+          color: section.summaryTone === "warning" ? Commons.Color.warning : section.foreground
+          muted: section.summaryTone === ""
           horizontalAlignment: Text.AlignRight
         }
       }

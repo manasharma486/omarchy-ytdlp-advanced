@@ -1,4 +1,4 @@
-"""Local operations used by the Tools panel. Requests are read from standard input."""
+"""Local operations used by the panel (batch card, Settings → Health). Requests are read from standard input."""
 import hashlib
 import io
 import json
@@ -18,6 +18,8 @@ DEPENDENCIES = {
     "yt-dlp": "yt-dlp", "ffmpeg": "ffmpeg", "ffprobe": "ffmpeg", "aria2c": "aria2",
     "node": "nodejs", "deno": "deno", "whisper-cli": "whisper-cpp", "wl-paste": "wl-clipboard",
 }
+# Packages that may be installed although no program on PATH stands for them.
+LIBRARIES = {"python-ytmusicapi"}
 LIMIT = 1024 * 1024
 
 
@@ -54,7 +56,7 @@ def read_batch(data):
 
 
 def package_command(package):
-    if package not in DEPENDENCIES.values():
+    if package not in DEPENDENCIES.values() and package not in LIBRARIES:
         raise ValueError("Choose a known dependency")
     return ["/usr/bin/pkexec", "/usr/bin/pacman", "-S", "--needed", "--noconfirm", "--", package]
 

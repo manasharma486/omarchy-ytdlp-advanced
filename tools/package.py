@@ -25,9 +25,9 @@ def main():
         sys.exit(f"Expected only the Omarchy manifest in the Git tree, found {manifests}")
     required = {"manifest.json", "omarchy/Panel.qml", "omarchy/i18n/en.json", "LICENSE",
                 "json_command.py", "main.py", "jobs.py", "extras.py", "local_state.py", "engine.py", "download.py", "captions.py", "preview.png", "README.md",
-                "browser/extension.json", "browser/host.py", "archive.py", "transfer.py",
-                "spotify.py", "ytmusic.py", "omarchy/Spotify.qml", "omarchy/Archive.qml",
-                "SPOTIFY.md", "ZIP.md"}
+                "browser/extension.json", "browser/host.py", "transfer.py",
+                "spotify.py", "ytmusic.py", "omarchy/SpotifyFlow.qml", "omarchy/SpotifyCard.qml",
+                "omarchy/ReviewPage.qml", "SPOTIFY.md"}
     if not required.issubset(names):
         sys.exit("Incomplete source tree")
     readme = git("show", "HEAD:README.md").decode()

@@ -413,3 +413,128 @@ def finish_transcripts(*args):
         self.assertEqual(self.cli("list")[0]["status"], "running")
         (self.home / "converted").touch()
         self.wait_job(job, "completed")
+
+    def wait_worker_exit(self):
+        lock = self.home / "STATE_HOME" / "madn.ytdlp" / "worker.lock"
+        with lock.open() as handle:
+            deadline = time.monotonic() + 8
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        self.fail("worker kept running after its queue was cleared")
+                    time.sleep(0.05)
+
+    def test_clear_queue_stops_live_worker_jobs_and_keeps_history(self):
+        self.assertEqual(self.cli("clear-queue"), {"removed": 0})
+        self.cli("settings", "--options", '{"concurrency":1}')
+        done = self.add("done")
+        (self.home / "done").touch()
+        self.wait_job(done, "completed")
+        first = self.add("first")
+        self.wait_job(first, "running", 42.5)
+        second, third = self.add("second"), self.add("third")
+        self.cli("pause", third)
+        self.assertEqual(self.cli("clear-queue"), {"removed": 3})
+        # Nothing moves to history, and the worker neither resurrects nor replaces a job.
+        self.assertEqual([j["id"] for j in self.cli("list")], [done])
+        self.wait_marker("first.terminated")
+        self.wait_worker_exit()
+        self.assertEqual([(j["id"], j["status"]) for j in self.cli("list")], [(done, "completed")])
+        stats = self.cli("stats")
+        self.assertEqual((stats["total"], stats["cancelled"], stats["failed"]), (1, 0, 0))
+        self.assertEqual(len((self.home / "calls").read_text().splitlines()), 2)
+        self.assertFalse((self.home / "first clip.mp4").exists())
+        for job_id in (first, second, third):
+            self.cli("retry", job_id, error=True)
+        self.assertEqual(self.cli("clear-queue"), {"removed": 0})
+        # The queue still hands new work to a worker.
+        after = self.add("after")
+        self.wait_job(after, "running", 42.5)
+        (self.home / "after").touch()
+        self.wait_job(after, "completed")
+
+    def test_clear_queue_with_concurrent_adds_loses_no_request(self):
+        self.cli("settings", "--options", '{"concurrency":2}')
+        early = [self.add(f"early{i}") for i in range(3)]
+        self.wait_job(early[0], "running", 42.5)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+            added = [pool.submit(self.add, f"late{i}") for i in range(6)]
+            cleared = pool.submit(self.cli, "clear-queue")
+            ids = {job.result() for job in added}
+            removed = cleared.result()["removed"]
+        remaining = {job["id"] for job in self.cli("list")}
+        # Every admitted request was either removed by the clear or is still pending.
+        self.assertLessEqual(remaining, ids)
+        self.assertEqual(removed + len(remaining), 9)
+        self.assertGreaterEqual(removed, 3)
+        stats = self.cli("stats")
+        self.assertEqual(stats["total"], len(remaining))
+        self.assertEqual(self.cli("clear-queue"), {"removed": len(remaining)})
+        self.wait_worker_exit()
+        self.assertEqual(self.cli("list"), [])
+
+    def test_take_returns_request_of_waiting_jobs_only(self):
+        self.cli("settings", "--options", '{"concurrency":1}')
+        running = self.add("running")
+        self.wait_job(running, "running", 42.5)
+        queued = self.add("queued?x=1&y=2", quality="720", mode="audio")
+        paused = self.add("paused", engine="nightly")
+        last = self.add("last")
+        self.cli("pause", paused)
+        self.assertIn("running", self.cli("take", running, error=True)["error"])
+        self.cli("take", "missing", error=True)
+        self.cli("take", error=True)
+        taken = self.cli("take", queued)
+        self.assertEqual((taken["id"], taken["url"], taken["status"]), (queued, URL + "queued?x=1&y=2", "queued"))
+        self.assertEqual(taken["options"], {"quality": "720", "mode": "audio", "dest": taken["options"]["dest"]})
+        self.assertNotIn("summary", taken)
+        self.assertEqual(self.cli("take", paused)["options"]["engine"], "nightly")
+        self.cli("take", queued, error=True)
+        self.assertEqual([j["id"] for j in self.cli("list")], [running, last])
+        self.assertEqual(self.cli("list", "--section", "queue")["pending"], 2)
+        (self.home / "release-all").touch()
+        self.wait_job(running, "completed")
+        self.wait_job(last, "completed")
+        self.assertIn("completed", self.cli("take", running, error=True)["error"])
+        # Taken requests never ran and left no history.
+        self.assertEqual(self.cli("stats")["total"], 2)
+        self.assertEqual(len((self.home / "calls").read_text().splitlines()), 2)
+
+    def test_retry_with_options_patch(self):
+        job_id = self.add("flaky", quality="720")
+        self.wait_job(job_id, "failed")
+        for patch in ("{", "[]", '"nightly"'):
+            self.cli("retry", job_id, "--options", patch, error=True)
+        self.cli("retry", job_id, "--opt", '{"engine":"nightly"}', error=True)
+        self.assertEqual(self.wait_job(job_id, "failed")["options"]["quality"], "720")
+        (self.home / "retry-ok").touch()
+        (self.home / "flaky").touch()
+        retried = self.cli("retry", job_id, "--options", '{"engine":"nightly","quality":null}')
+        self.assertEqual(retried["status"], "queued")
+        self.assertEqual(retried["options"], {"engine": "nightly", "dest": retried["options"]["dest"]})
+        finished = self.wait_job(job_id, "completed")
+        self.assertEqual(finished["options"], retried["options"])
+        calls = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
+        self.assertEqual(calls, [["fake-system", URL + "flaky"], ["fake-nightly", URL + "flaky"]])
+        self.assertEqual(self.cli("stats")["total"], 1)
+
+    def test_retry_patch_is_validated_before_the_job_changes(self):
+        self.cli("settings", "--options", '{"concurrency":1}')
+        first = self.add("first")
+        self.wait_job(first, "running", 42.5)
+        expired = self.add("expired")
+        self.cli("retry", expired, "--options", '{"engine":"nightly"}', error=True)
+        self.cli("retry", first, "--options", '{"engine":"nightly"}', error=True)
+        self.cli("cancel", expired)
+        (self.home / "reject").touch()
+        self.assertIn("revalidation", self.cli("retry", expired, "--options", '{"engine":"nightly"}',
+                                               error=True)["error"])
+        stored = next(j for j in self.cli("list") if j["id"] == expired)
+        self.assertEqual(stored["status"], "cancelled")
+        self.assertNotIn("engine", stored["options"])
+        # Without a patch a retry stays a plain state change, as before.
+        self.assertEqual(self.cli("retry", expired)["status"], "queued")
+

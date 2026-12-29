@@ -34,8 +34,6 @@ Ui.Panel {
   readonly property bool ready: !resolving && !optionsSheet.validationError
   readonly property bool inspectingCurrent: inspection.running && inspection.requestedLink === link
   readonly property bool canSubmit: !!link && ready && !(media && protectedOnly) && !inspectingCurrent
-  // The composer and the list show on Downloads unless the options sheet covers them.
-  readonly property bool showDownload: page === "downloads" && sheet === ""
   readonly property var privateKeys: ["proxy", "headers", "cookies_file", "referer", "user_agent"]
 
   function savedOptions(values) {
@@ -44,41 +42,53 @@ Ui.Panel {
     return safe
   }
 
+  // Pages. "main" is the one screen (composer + list); the others are
+  // sub-pages that replace the body and start with a SubHeader:
+  // "options" | "settings" | "studio" | "review".
+  property string page: "main"
+
+  // The list is two listings. `snapshot` is the reply for the queue section
+  // (running, queued and paused jobs) and carries the counts the bar button
+  // shows; `earlier` is the reply for the history section, paged and searched.
   property var snapshot: ({items: [], pending: 0, active: 0, history: 0, total: 0, rate: 0})
+  property var earlier: ({items: [], history: 0, total: 0})
+  property int queueOffset: 0
   property int pageOffset: 0
-  // Navigation. page: "downloads" | "tools" | "settings"; view (the Downloads
-  // filter): "active" | "done" | "scheduled"; sheet: "" | "options".
-  property string page: "downloads"
-  property string view: "active"
-  property string sheet: ""
-  // The backend still calls its two list sections "queue" and "history".
-  readonly property string section: view === "done" ? "history" : "queue"
-  readonly property string query: section === "history" ? downloadsView.searchText.trim() : ""
-  readonly property var listArgs: ["list", "--section", section, "--offset", String(pageOffset), "--search=" + query]
-  readonly property bool listed: snapshot.section === section && snapshot.query === query && snapshot.offset === pageOffset
-  readonly property var jobs: listed ? snapshot.items : []
+  property bool queueListed: false
+  readonly property string query: downloadsView.searchText.trim()
+  readonly property var queueArgs: ["list", "--section", "queue", "--offset", String(queueOffset), "--search="]
+  readonly property var listArgs: ["list", "--section", "history", "--offset", String(pageOffset), "--search=" + query]
+  // False while a listing for a new search or page is on its way.
+  readonly property bool listed: earlier.query === query && earlier.offset === pageOffset
+  readonly property var jobs: snapshot.items || []
+  readonly property var earlierJobs: listed ? earlier.items || [] : []
   property string failure: ""
   property string spotifyNotice: ""
   property bool spotifyHasReview: false
   property int concurrency: 2
-  property var samples: []
   readonly property real rate: snapshot.rate
   property var formats: []
   property string formatId: ""
   property string inspectedTitle: ""
   property var presets: ({})
   property string presetName: ""
-  property var stats: ({})
+  // Folders besides the download folder where an Exportify file was picked
+  // by hand; the Spotify flow scans them too. Kept in the plugin settings.
+  property var spotifyFolders: []
+  // The link queued last: filling the field from the clipboard skips it.
+  property string queuedLink: ""
   readonly property bool busy: !!snapshot.busy
   readonly property string barStatus: snapshot.progress > 0
     ? Commons.I18n.formatNumber(snapshot.progress, 0) + "%" : Commons.I18n.formatNumber(snapshot.pending)
   readonly property string link: composer.link
   // Options that differ from the defaults, not counting what the composer shows itself.
-  readonly property int changedCount: Object.keys(options).filter(key =>
-    !["mode", "quality", "audio_format", "dest"].includes(key) && options[key] !== undefined).length
+  // (The sheet counts values that differ from their resting state, so a
+  // toggle switched on and off again is not counted.)
+  readonly property int changedCount: optionsSheet.changedTotal
   // For the harness and for debugging: the area components by name.
   readonly property var areas: ({composer: composer, downloads: downloadsView, options: optionsSheet,
-                                 tools: toolsPane, settings: settingsView})
+                                 settings: settingsView, studio: studio, review: reviewPage,
+                                 spotify: spotifyFlow, schedules: schedules})
   readonly property bool media: ["video", "video-only", "audio"].includes(options.mode)
   readonly property var submission: formatId && media ? Object.assign({}, options, {format_id: formatId}) : options
 
@@ -122,13 +132,23 @@ Ui.Panel {
 
   function refresh() {
     if (reordering) return
-    if (!listing.running) listing.run(listArgs)
+    if (!listing.running) listing.run(queueArgs)
     else reload.restart()
+  }
+
+  function refreshEarlier() {
+    if (reordering) return
+    if (!history.running) history.run(listArgs)
+    else reloadEarlier.restart()
   }
 
   function goToPage(offset) {
     pageOffset = offset
-    scroll.contentY = 0
+    reloadEarlier.restart()
+  }
+
+  function goToQueuePage(offset) {
+    queueOffset = offset
     reload.restart()
   }
 
@@ -144,20 +164,9 @@ Ui.Panel {
       || /^spotify:(?:track|playlist):[0-9A-Za-z]{22}$/i.test(value)
   }
 
+  // Only an ordinary single link is submitted here. Spotify links and
+  // batches have `link` empty: their cards under the composer do the work.
   function submit(inspect) {
-    if (isSpotifyUrl(link)) {
-      if (inspect || !link || !ready) return
-      composer.commitFolder()
-      failure = ""
-      spotifyNotice = ""
-      spotifyHasReview = false
-      const target = link
-      monitor.ignore(target)
-      composer.clearLink()
-      root.page = "tools"
-      toolsPane.startSpotify(target)
-      return
-    }
     if (inspect ? (!link || !ready || inspection.running) : (!canSubmit || actions.running)) return
     composer.commitFolder()
     failure = ""
@@ -171,26 +180,57 @@ Ui.Panel {
     else root.failure = strings.t("absolute")
   }
 
-  // Esc: leave the sheet or the open tool first, then close the panel.
+  // Esc: an open menu takes the key itself; then a confirmation or a card
+  // under the composer closes, then the sub-page, then the panel.
   function back() {
-    if (sheet !== "") sheet = ""
-    else if (page !== "tools" || !toolsPane.goBack()) root.close()
+    if (page === "options" && optionsSheet.dismiss()) return
+    if (page !== "main") page = "main"
+    else if (!downloadsView.dismiss() && !composer.dismiss()) root.close()
   }
 
-  function showTools() {
-    sheet = ""
-    page = "tools"
-  }
-
-  function showQueue() {
-    sheet = ""
-    page = "downloads"
-    view = "active"
+  function showMain() {
+    page = "main"
     scroll.contentY = 0
   }
 
-  function paste() {
-    if (!clipboard.running) clipboard.running = true
+  function showSettings() {
+    page = "settings"
+    if (settingsView.needsAttention) settingsView.showAttention()
+  }
+
+  // Studio as a sub-page. `path` and `mode` ("editor" | "speech" | "embed" |
+  // "normalize") are optional: a row opens its file in the mode it asked for.
+  function openStudio(path, mode) {
+    page = "studio"
+    if (path) studio.openFile(path, mode || "")
+    else if (mode) studio.mode = mode
+  }
+
+  // "Edit options" of a queued job: it leaves the queue and its link and
+  // options come back to the composer (see `actions`).
+  property string editingJob: ""
+  function editJob(id) {
+    editingJob = id
+    invoke(["take", id])
+  }
+
+  // Replace the options with those of a job (private keys are not in a listing).
+  function loadOptions(values) {
+    sitePatch = {}
+    optionsSheet.clearHeaderDraft()
+    presetName = ""
+    formatId = ""
+    baseOptions = compatible(Object.assign({}, defaults, values || {}))
+    persist.restart()
+  }
+
+  // The paste button reads the clipboard and says so when it holds no link.
+  // `quiet` is the read when the panel opens: it fills an empty field with
+  // one link and is silent otherwise.
+  function paste(quiet) {
+    if (clipboard.running) return
+    clipboard.quiet = quiet === true
+    clipboard.running = true
   }
 
   function choosePreset(name) {
@@ -211,17 +251,22 @@ Ui.Panel {
     failure = ""
   }
   onSettingsChanged: {
-    if (!persist.running) watchClipboard = setting("watchClipboard", false) === true
-    if (!persist.running && JSON.stringify(settings?.downloadOptions) !== JSON.stringify(savedOptions(baseOptions)))
+    if (persist.running) return
+    watchClipboard = setting("watchClipboard", false) === true
+    const folders = setting("spotifyFolders", [])
+    spotifyFolders = Array.isArray(folders) ? folders.filter(f => typeof f === "string" && f.startsWith("/")).slice(-8) : []
+    if (JSON.stringify(settings?.downloadOptions) !== JSON.stringify(savedOptions(baseOptions)))
       restore()
   }
   onOpenedChanged: {
     if (opened) {
       refresh()
+      refreshEarlier()
+      schedules.refresh()
       config.run(["settings"])
       presetCommand.run(["presets"])
-      if (view === "scheduled") downloadsView.refreshAutomation()
-      if (view === "done") statistics.run(["stats"])
+      // No clipboard polling: one read, only now, only for an empty field.
+      if (watchClipboard && !composer.linkText) paste(true)
     } else {
       reordering = false
       composer.commitFolder()
@@ -229,22 +274,16 @@ Ui.Panel {
   }
   onPageChanged: {
     reordering = false
-    // The sheet belongs to Downloads: leaving the page any way closes it, so
-    // Esc never spends a press on a sheet nobody can see.
-    if (page !== "downloads") sheet = ""
-    // The list was not shown while another page was up; bring it up to date.
-    else reload.restart()
     scroll.contentY = 0
+    if (page !== "main") return
+    // The list was not shown while a sub-page was up; bring it up to date.
+    reload.restart()
+    reloadEarlier.restart()
+    schedules.refresh()
+    // Typing goes to the link field again.
+    if (opened) Qt.callLater(composer.focusLink)
   }
-  onSheetChanged: scroll.contentY = 0
-  // Coming back to the composer, typing goes to the link field again.
-  onShowDownloadChanged: if (showDownload && opened) Qt.callLater(composer.focusLink)
-  onViewChanged: {
-    reordering = false
-    goToPage(0)
-    if (view === "scheduled") downloadsView.refreshAutomation()
-    if (view === "done") statistics.run(["stats"])
-  }
+  onQueryChanged: goToPage(0)
   Component.onCompleted: {
     restore()
     watchClipboard = setting("watchClipboard", false) === true
@@ -258,29 +297,42 @@ Ui.Panel {
     onTriggered: {
       const entry = Object.assign({}, root.settings, {
         downloadOptions: root.savedOptions(root.baseOptions),
-        watchClipboard: root.watchClipboard
+        watchClipboard: root.watchClipboard,
+        spotifyFolders: root.spotifyFolders
       })
       if (root.bar?.shell?.updateEntryInline) root.bar.shell.updateEntryInline(root.moduleName, entry)
     }
   }
   Timer { id: reload; interval: 120; onTriggered: root.refresh() }
+  Timer { id: reloadEarlier; interval: 120; onTriggered: root.refreshEarlier() }
   Timer {
     interval: root.busy ? 1000 : root.opened ? 4000 : 20000
     running: true
     repeat: true
     onTriggered: root.refresh()
   }
+  // The queue section. Its reply also says whether the history changed, so
+  // the Earlier section is read again only then (and never while closed).
   JsonCommand {
     id: listing
     onSuccess: function(result) {
-      if (root.reordering || JSON.stringify(request) !== JSON.stringify(root.listArgs)) return
+      if (root.reordering || JSON.stringify(request) !== JSON.stringify(root.queueArgs)) return
       const changed = result.history !== root.snapshot.history || result.latest !== root.snapshot.latest
-      result.section = root.section
+      root.queueOffset = result.offset
+      root.snapshot = result
+      root.queueListed = true
+      if (changed && root.opened) root.refreshEarlier()
+    }
+    onFailure: message => root.failure = message
+  }
+  JsonCommand {
+    id: history
+    onSuccess: function(result) {
+      if (root.reordering || JSON.stringify(request) !== JSON.stringify(root.listArgs)) return
       result.query = root.query
       root.pageOffset = result.offset
-      root.snapshot = result
-      root.samples = result.active ? root.samples.slice(-39).concat([root.rate]) : []
-      if (root.view === "done" && changed) statistics.run(["stats"])
+      root.earlier = result
+      Qt.callLater(scroll.returnToBounds)
     }
     onFailure: message => root.failure = message
   }
@@ -302,14 +354,27 @@ Ui.Panel {
     id: actions
     onSuccess: function(result) {
       if (request[0] === "add") {
-        monitor.ignore(request[1])
+        root.queuedLink = request[1]
         if (root.link === request[1]) composer.clearLink()
-        root.showQueue()
+        root.showMain()
       }
-      if (request[0] === "retry") root.showQueue()
+      // "Edit options": the job left the queue; the composer gets it back.
+      // The same command without that request only removes a queued job.
+      if (request[0] === "take") {
+        const edit = root.editingJob === request[1]
+        root.editingJob = ""
+        if (edit && result?.url) {
+          root.showMain()
+          composer.load(result.url, result.options || {})
+        }
+      }
       root.refresh()
+      root.refreshEarlier()
     }
-    onFailure: message => root.failure = message
+    onFailure: function(message) {
+      if (request[0] === "take") root.editingJob = ""
+      root.failure = message
+    }
   }
   // Inspection failures also carry structured access information.
   Process {
@@ -355,29 +420,61 @@ Ui.Panel {
     }
     onFailure: message => root.failure = message
   }
-  JsonCommand {
-    id: statistics
-    script: "extras.py"
-    onSuccess: result => root.stats = result
-    onFailure: message => root.failure = message
-  }
-  ClipboardMonitor {
-    id: monitor
-    enabled: root.watchClipboard
-    onDetected: function(link) {
-      if (!composer.linkText && !(root.opened && composer.linkFocused)) composer.setLink(link)
-    }
-  }
+  // One bounded read of the clipboard through the supervised helper. It may
+  // return several links, one per line; anything else comes back empty.
   Process {
     id: clipboard
+    property bool quiet: false
     command: ["python3", "-I", "-S", decodeURIComponent(String(Qt.resolvedUrl("../json_command.py")).slice(7)),
               "--paste"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        const link = text.trim()
-        if (link.length <= 8192 && (/^https?:\/\/\S+$/i.test(link) || root.isSpotifyUrl(link))) composer.setLink(link)
+        const links = text.split("\n").map(line => line.trim()).filter(link => link.length <= 8192
+          && (/^https?:\/\/\S+$/i.test(link) || root.isSpotifyUrl(link))).slice(0, 200)
+        if (clipboard.quiet) {
+          if (links.length === 1 && links[0] !== root.queuedLink && !composer.linkText) composer.setLink(links[0])
+        } else if (links.length > 0) composer.setLink(links.join("\n"))
         else root.failure = strings.t("noLink")
+      }
+    }
+  }
+  Schedules {
+    id: schedules
+    polling: root.opened && root.page === "main"
+    onFailure: message => root.failure = message
+    onSubmitted: root.refresh()
+  }
+  SpotifyFlow {
+    id: spotifyFlow
+    catalog: strings
+    options: root.options
+    home: root.home
+    folders: root.spotifyFolders
+    defaultDest: root.defaultDest
+    ready: root.ready
+    onFailure: message => root.failure = message
+    onFoldersEdited: function(folders) {
+      root.spotifyFolders = folders
+      persist.restart()
+    }
+    onQueued: function(added, reviewCount) {
+      root.refresh()
+      if (composer.kind === "spotify" && spotifyFlow.phase === "") composer.clearLink()
+      // Queued from the review page with tracks left: stay there.
+      const reviewing = root.page === "review" && reviewCount > 0
+      root.spotifyHasReview = reviewCount > 0 && !reviewing
+      if (added > 0) {
+        // Two whole sentences, each with its own singular.
+        const done = added === 1 ? strings.t("spotifyBannerQueuedOne")
+          : strings.t("spotifyBannerQueued").arg(Commons.I18n.formatNumber(added))
+        const left = reviewCount === 1 ? strings.t("spotifyBannerReviewOne")
+          : strings.t("spotifyBannerReview").arg(Commons.I18n.formatNumber(reviewCount))
+        root.spotifyNotice = reviewCount > 0 ? done + " " + left : done
+        if (!reviewing) root.showMain()
+      } else if (reviewCount > 0) {
+        root.spotifyNotice = ""
+        root.page = "review"
       }
     }
   }
@@ -391,7 +488,7 @@ Ui.Panel {
     onPressed: root.toggle()
   }
 
-  // Dismissible inline message under the navigation row.
+  // Dismissible inline message under the header.
   component Notice: Rectangle {
     id: notice
     property string icon: ""
@@ -442,14 +539,14 @@ Ui.Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    yielding: toolsPane.choosing
-    focusTarget: root.showDownload ? composer.linkField : scroll
+    yielding: studio.choosing
+    focusTarget: root.page === "main" ? composer.linkField : scroll
     contentWidth: panel.fittedContentWidth(Style.space(580))
     contentHeight: panel.fittedContentHeight(Math.min(Style.space(710), header.implicitHeight + body.implicitHeight + Style.space(12)))
 
     // A focus scope, so Esc still arrives after the focused control went away
-    // with its page (a hub card, the sheet's Back). Controls that use the key
-    // themselves (an open dropdown, the folder field) take it first.
+    // with its page (a sub-page's Back). Controls that use the key themselves
+    // (an open menu or dropdown, the folder field) take it first.
     FocusScope {
       id: surface
       anchors.fill: parent
@@ -463,35 +560,67 @@ Ui.Panel {
         anchors.right: parent.right
         spacing: Style.space(6)
         RowLayout {
+          visible: root.page === "main"
           Layout.fillWidth: true
           spacing: Style.space(4)
-          Action {
-            selected: root.page === "downloads"
-            text: strings.t("nav.downloads") + (root.snapshot.pending ? "  " + Commons.I18n.formatNumber(root.snapshot.pending) : "")
-            onClicked: { root.sheet = ""; root.page = "downloads" }
+          Label {
+            text: strings.t("nav.title")
+            color: root.fg
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+            Accessible.role: Accessible.Heading
+            Accessible.name: text
           }
-          Action {
-            selected: root.page === "tools"
-            text: strings.t("nav.tools")
-            onClicked: root.showTools()
-          }
-          Action {
-            selected: root.page === "settings"
-            text: strings.t("nav.settings")
-            onClicked: { root.sheet = ""; root.page = "settings" }
-          }
-          Item { Layout.fillWidth: true }
           IconAction {
-            visible: settingsView.needsAttention
-            iconText: "\u{F0028}"
-            foreground: Commons.Color.urgent
-            hoverColor: Commons.Color.urgent
-            tooltipText: strings.t("nav.health")
-            onClicked: {
-              root.sheet = ""
-              root.page = "settings"
-              settingsView.showAttention()
+            iconText: "\u{F0A17}"
+            tooltipText: strings.t("nav.studio")
+            onClicked: root.openStudio("", "")
+          }
+          IconAction {
+            id: gear
+            iconText: "\u{F0493}"
+            tooltipText: settingsView.needsAttention ? strings.t("nav.health") : strings.t("nav.settings")
+            onClicked: root.showSettings()
+            // Health dot: something in Settings → Health needs attention.
+            Rectangle {
+              visible: settingsView.needsAttention
+              anchors.top: parent.top
+              anchors.right: parent.right
+              anchors.margins: Style.space(3)
+              width: Style.space(7)
+              height: width
+              radius: width / 2
+              color: Commons.Color.urgent
             }
+          }
+        }
+        // Every sub-page starts here: Back, its title, and its extras.
+        SubHeader {
+          visible: root.page !== "main"
+          title: root.page === "options" ? strings.t("sheet.title") : root.page === "settings" ? strings.t("nav.settings")
+            : root.page === "studio" ? strings.t("nav.studio") : root.page === "review" ? strings.t("review.title") : ""
+          backLabel: strings.t("nav.back")
+          onBack: root.page = "main"
+          Label {
+            visible: root.page === "options" && root.changedCount > 0
+            Layout.fillWidth: false
+            text: strings.t("sheet.changed").arg(Commons.I18n.formatNumber(root.changedCount))
+            color: root.fg
+            muted: true
+          }
+          Action {
+            visible: root.page === "options"
+            destructive: true
+            text: strings.t("sheet.reset")
+            onClicked: root.choosePreset("")
+          }
+          Label {
+            visible: root.page === "review" && !!spotifyFlow.playlistName
+            Layout.fillWidth: false
+            text: strings.t("review.left").arg(spotifyFlow.playlistName)
+              .arg(Commons.I18n.formatNumber(spotifyFlow.reviewTracks.length))
+            color: root.fg
+            muted: true
           }
         }
         Notice {
@@ -513,8 +642,7 @@ Ui.Panel {
             onClicked: {
               root.spotifyNotice = ""
               root.spotifyHasReview = false
-              root.showTools()
-              toolsPane.openSpotifyReview()
+              root.page = "review"
             }
           }
         }
@@ -544,22 +672,26 @@ Ui.Panel {
           Composer {
             id: composer
             Layout.fillWidth: true
-            visible: root.showDownload
+            visible: root.page === "main"
             catalog: strings
             options: root.options
             presets: root.presets
             presetName: root.presetName
             home: root.home
             defaultDest: root.defaults.dest
+            spotifyFlow: spotifyFlow
+            schedules: schedules
             foreground: root.fg
             resolving: root.resolving
             siteApplied: Object.keys(root.sitePatch).length > 0
+            ready: root.ready
             canSubmit: root.canSubmit
             submitting: actions.running
             canInspect: inspectGate.enabled
             inspecting: inspection.running
-            spotifyLink: root.isSpotifyUrl(root.link)
+            spotifyLink: root.isSpotifyUrl(composer.source)
             validationError: optionsSheet.validationError
+            submission: root.submission
             formats: root.formats
             formatId: root.formatId
             inspectedTitle: root.inspectedTitle
@@ -569,49 +701,55 @@ Ui.Panel {
             optionsSummary: [root.options.engine || "system", root.options.speed || "auto", root.options.browser || ""].filter(Boolean).join("  ·  ")
             onSubmitted: root.submit(false)
             onInspectRequested: root.submit(true)
-            onPasteRequested: root.paste()
+            onPasteRequested: root.paste(false)
             onChanged: (key, value) => root.change(key, value)
             onPresetChosen: name => root.choosePreset(name)
             onFormatChosen: id => root.formatId = id
-            onOptionsRequested: root.sheet = "options"
+            onOptionsRequested: root.page = "options"
             onOpenFolderRequested: root.openFolder()
+            onOptionsLoaded: values => root.loadOptions(values)
+            onBatchSubmitted: root.refresh()
+            onScheduleSubmitted: root.refresh()
+            onReviewRequested: root.page = "review"
+            onSettingsRequested: root.showSettings()
+            onFailure: message => root.failure = message
           }
-          Ui.PanelSeparator { visible: root.showDownload; Layout.fillWidth: true; foreground: root.fg }
           DownloadsView {
             id: downloadsView
             Layout.fillWidth: true
-            visible: root.opened && root.showDownload
+            visible: root.opened && root.page === "main"
             catalog: strings
             foreground: root.fg
-            view: root.view
             jobs: root.jobs
-            listed: root.listed
-            snapshot: root.snapshot
+            queue: root.snapshot
+            queueListed: root.queueListed
+            earlierJobs: root.earlierJobs
+            browser: root.options.browser || ""
+            earlierListed: root.listed
+            earlier: root.earlier
             pageOffset: root.pageOffset
-            samples: root.samples
-            stats: root.stats
-            automationLink: root.canSubmit ? root.link : ""
-            automationOptions: root.submission
-            onViewChosen: name => root.view = name
-            onSearchEdited: root.goToPage(0)
+            rules: schedules.rules
+            timerNeeded: schedules.timerNeeded
+            timerInstalled: !!schedules.service?.installed
             onPageRequested: offset => root.goToPage(offset)
+            onQueuePageRequested: offset => root.goToQueuePage(offset)
             onAction: args => root.invoke(args)
+            onClearQueueRequested: root.invoke(["clear-queue"])
             onReorderStarted: root.reordering = true
             onReorderEnded: {
               root.reordering = false
               if (!actions.running) root.refresh()
             }
-            onStudioRequested: function(path) {
-              toolsPane.openStudio(path)
-              root.showTools()
-            }
-            onFailure: message => root.failure = message
-            onSubmitted: root.refresh()
+            onStudioRequested: (path, mode) => root.openStudio(path, mode)
+            onEditRequested: id => root.editJob(id)
+            onRuleAction: (id, op) => schedules.act(id, op)
+            onTimerEnableRequested: schedules.enableTimer()
+            onTimerAction: op => op === "remove" ? schedules.disableTimer() : schedules.tick()
           }
           OptionsSheet {
             id: optionsSheet
             Layout.fillWidth: true
-            visible: root.opened && root.page === "downloads" && root.sheet === "options"
+            visible: root.opened && root.page === "options"
             catalog: strings
             foreground: root.fg
             options: root.options
@@ -619,9 +757,10 @@ Ui.Panel {
             presetName: root.presetName
             changedCount: root.changedCount
             ready: root.ready
-            onClosed: root.sheet = ""
+            onClosed: root.page = "main"
             onChanged: (key, value) => root.change(key, value)
             onPresetNameEdited: text => root.presetName = text
+            onPresetChosen: name => root.choosePreset(name)
             onSaveRequested: function(name) {
               composer.commitFolder()
               presetCommand.run(["save", name, "--options", JSON.stringify(root.savedOptions(root.baseOptions))])
@@ -629,38 +768,21 @@ Ui.Panel {
             onForgetRequested: name => presetCommand.run(["forget", name])
             onResetRequested: root.choosePreset("")
           }
-          Tools {
-            id: toolsPane
+          Studio {
+            id: studio
             Layout.fillWidth: true
-            visible: root.opened && root.page === "tools"
+            visible: root.opened && root.page === "studio"
             catalog: strings
-            options: root.options
-            ready: root.ready
             onFailure: message => root.failure = message
-            onSubmitted: root.refresh()
-            onSpotifyQueued: function(added, skipped, reviewCount) {
-              root.refresh()
-              if (added > 0) {
-                root.spotifyHasReview = reviewCount > 0
-                root.spotifyNotice = reviewCount > 0
-                  ? strings.t("spotifyBannerReview").arg(added).arg(reviewCount)
-                  : strings.t("spotifyBannerQueued").arg(added)
-                root.showQueue()
-              } else if (reviewCount > 0) {
-                root.spotifyNotice = ""
-                root.spotifyHasReview = false
-                root.showTools()
-                toolsPane.openSpotifyReview()
-              }
-            }
-            onSpotifyReviewNeeded: function(sessionName, queuedCount, reviewCount) {
-              root.spotifyNotice = ""
-              root.spotifyHasReview = reviewCount > 0
-              if (root.page !== "tools") {
-                root.showTools()
-                toolsPane.openSpotifyReview()
-              }
-            }
+          }
+          ReviewPage {
+            id: reviewPage
+            Layout.fillWidth: true
+            visible: root.opened && root.page === "review"
+            catalog: strings
+            flow: spotifyFlow
+            foreground: root.fg
+            onClosed: root.page = "main"
           }
           SettingsView {
             id: settingsView
@@ -678,6 +800,7 @@ Ui.Panel {
               root.watchClipboard = !root.watchClipboard
               persist.restart()
             }
+            onOptionChanged: (key, value) => root.change(key, value)
             onConcurrencyChosen: value => config.run(["settings", "--options", JSON.stringify({concurrency: value})])
             onSiteLookupStarted: root.lookupFailed = false
             onSiteLookupFailed: function(message) {

@@ -6,7 +6,15 @@ The worker keeps existing jobs compatible. Each of these options defaults to off
 python3 main.py add "$URL" --options '{"speed":"fast","auto_recover":true,"inhibit_sleep":true,"completion":"notify"}'
 python3 main.py inspect "$URL" --options '{}'
 python3 main.py move "$JOB_ID" 0
+python3 main.py take "$JOB_ID"
+python3 main.py retry "$JOB_ID" --options '{"browser":"chromium"}'
+python3 main.py clear-queue
 ~~~
+
+- `take` removes a queued or paused job and prints it (`url`, `options`, …). The panel uses it for **Edit options**, which puts the link and options back in the link field, and for **Remove from queue**. Nothing goes to history.
+- `retry --options` merges the patch into the job's stored options and validates the result like `add`; a `null` value removes an option and `"dest": ""` means the default folder. The panel's **Retry with browser sign-in** sends `{"browser": …, "cookies_file": null}`.
+- `clear-queue` stops running jobs and deletes every queued, running and paused job, printing `{"removed": n}`. Finished history is untouched and the removed jobs do not appear in it.
+- `python3 json_command.py --paste` prints 1 to 200 validated http(s) links from the clipboard, one per line, and nothing if any entry is invalid or the clipboard exceeds 64 KiB.
 
 ## Queue capacity and paging
 
@@ -20,13 +28,13 @@ New submissions and retries share 500 slots across queued, running and paused jo
 
 Every attempt has a watchdog, even when automatic recovery is off. Ordinary startup and transfer time out after 10 inactive minutes. Playlist startup and postprocessing allow an hour. A live or scheduled stream gets an hour to start, extended when the requested wait interval plus 10 minutes is longer. Startup and transfer allowances include the configured maximum sleep. Each attempt also has a seven-day runtime limit plus the startup allowance and requested recording duration. Queue waiting time does not count.
 
-When a timeout ends a job, the worker stops its process group and releases the slot. A failed job remains available for manual retry in History.
+When a timeout ends a job, the worker stops its process group and releases the slot. A failed job remains available for manual retry under **Earlier**.
 
 Enable `auto_recover` to give a single video or audio job one extra attempt after 90 seconds without progress or disk writes. The worker adds the configured maximum sleep interval to this timeout to allow for pauses between video and audio streams. It can also switch after a reported read timeout or connection reset during transfer. Only eligible transfers get this early retry. The general watchdog still applies to every phase. The detector is an estimate. Sparse downloader progress and filesystems that do not report write counts can cause a slow transfer to look stalled.
 
 The worker stops the stalled process group, waits five seconds, then tries alternate settings. During this wait you can pause or cancel. Direct HTTP(S) jobs can switch from native downloading to aria2c if installed. Signed-in jobs and jobs with explicit chunk or throttling settings stay on the native path. Jobs already using aria2c and segmented streams fall back to conservative native settings. The retry uses one concurrent fragment, up to two aria2c connections and up to three internal yt-dlp retries. A second stall ends the job. Explicit access failures are never a reason to retry. Manual Retry resets the recovery allowance.
 
-Each downloader uses a separate hidden temporary folder under the destination to keep sparse aria2c files apart from native partials. Switching can require downloading from the beginning. New recovery folders use `.madn-<job-id>-<downloader>-<random suffix>`. On successful recovery the worker removes abandoned partials from the previous downloader’s own scratch folder. Check the queue before removing other partial files.
+Each downloader uses a separate hidden temporary folder under the destination to keep sparse aria2c files apart from native partials. Switching can require downloading from the beginning. New recovery folders use `.madn-<job-id>-<downloader>-<random suffix>`. On successful recovery the worker removes abandoned partials from the previous downloader’s own scratch folder. Cancel keeps a job's partial files so a retry can resume; `clear-queue` and `take` remove the job's own recorded recovery folders in the background, because those jobs can no longer be retried. Check the queue before removing other partial files.
 
 Before a recoverable download starts, the launcher waits up to 30 seconds for the worker to commit the folder identity to SQLite. If the worker exits before the commit, a hidden folder containing at most an empty ownership marker may remain. Retry creates a fresh folder and leaves unrecorded folders untouched. After a commit, retry can resume partial downloads in the recorded private folder if its device, inode and marker still match. Older jobs can resume from their previously recorded device and inode pair.
 

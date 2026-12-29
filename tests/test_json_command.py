@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -12,6 +13,107 @@ import json_command
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class PasteTests(unittest.TestCase):
+    LINK = "https://example.invalid/clip?t=1&x=2"
+
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def paste(self, data):
+        # Only this disposable executable is on PATH. Never ask the real compositor.
+        if not isinstance(data, bytes):
+            data = data.encode()
+        (self.home / "clipboard").write_bytes(data)
+        return self.run_stub("sys.stdout.buffer.write(open(os.path.dirname(sys.argv[0]) + '/clipboard', 'rb').read())")
+
+    def run_stub(self, body):
+        stub = self.home / "wl-paste"
+        stub.write_text(f"#!{sys.executable}\nimport os, sys, time\n"
+                        "assert sys.argv[1:] == ['--no-newline', '--type', 'text']\n" + body)
+        stub.chmod(0o700)
+        return subprocess.check_output(
+            [sys.executable, "-I", "-S", ROOT / "json_command.py", "--paste"],
+            env={"HOME": str(self.home), "PATH": str(self.home)}, timeout=8)
+
+    def test_single_link_is_unchanged(self):
+        for data in (self.LINK, f"  {self.LINK}\n", f"\r\n\t{self.LINK} \r\n"):
+            with self.subTest(data=data):
+                self.assertEqual(self.paste(data), self.LINK.encode())
+        for data in ("", " \n\t ", "not a link", "example.invalid/clip", "https://", "file:///etc/passwd",
+                     "javascript:alert(1)", "https://name:secret@example.invalid/", "https://name@example.invalid/",
+                     "http://example.invalid:0", "http://example.invalid:99999", "http://example.invalid:x/",
+                     "https://example.invalid/a\\b", "https://example.invalid/\x00", "https://example.invalid/\x1b[0m",
+                     "https://example.invalid/\u00a0", "https://example.invalid/\u202e", "http://[::1",
+                     "https://example.invalid/" + "x" * 8192, b"https://example.invalid/\xff"):
+            with self.subTest(data=data):
+                self.assertEqual(self.paste(data), b"")
+        longest = "https://example.invalid/" + "x" * (8192 - 24)
+        self.assertEqual(self.paste(longest), longest.encode())
+
+    def test_several_links_are_printed_one_per_line(self):
+        links = [self.LINK, "http://example.invalid:8080/b", "https://example.invalid/c#d",
+                 "https://example.invalid/%E2%9C%93", "https://example.invalid/caf\u00e9"]
+        expected = "\n".join(links).encode()
+        for separator in ("\n", "\r\n", " ", "\t", " \n\n\t "):
+            with self.subTest(separator=separator):
+                self.assertEqual(self.paste(separator.join(links)), expected)
+                self.assertEqual(self.paste("\n" + separator.join(links) + "\r\n"), expected)
+        # Repeats are the duplicate checker's business, not the clipboard filter's.
+        self.assertEqual(self.paste(f"{self.LINK}\n{self.LINK}"), f"{self.LINK}\n{self.LINK}".encode())
+
+    def test_one_invalid_entry_rejects_the_whole_selection(self):
+        good = [self.LINK, "https://example.invalid/b"]
+        for bad in ("note:", "watch this", "ftp://example.invalid/a", "https://name:secret@example.invalid/a",
+                    "https://token@example.invalid/a", "http://example.invalid:0/", "example.invalid/a",
+                    "https://example.invalid/a\\b", "https://example.invalid/" + "x" * 8192,
+                    "https:///missing-host", "- https://example.invalid/item", f"<{self.LINK}>"):
+            for position in range(3):
+                entries = good[:position] + [bad] + good[position:]
+                with self.subTest(bad=bad, position=position):
+                    self.assertEqual(self.paste("\n".join(entries)), b"")
+        for separator in ("\x0b", "\x0c", "\x1c", "\x00", "\u00a0", "\u2028", "\u3000"):
+            with self.subTest(separator=separator):
+                self.assertEqual(self.paste(separator.join(good)), b"")
+        # Punctuation is legal inside a link, so it never separates two of them.
+        self.assertEqual(self.paste(",".join(good)), ",".join(good).encode())
+        self.assertEqual(self.paste("\n".join(good).encode() + b"\n\xff"), b"")
+        self.assertEqual(self.paste("\n".join(good).encode("utf-16")), b"")
+
+    def test_link_count_and_clipboard_size_are_bounded(self):
+        links = [f"https://example.invalid/v/{i}" for i in range(500)]
+        self.assertEqual(self.paste("\n".join(links[:200])).decode().split("\n"), links[:200])
+        result = self.paste("\n".join(links))
+        self.assertEqual(result.decode().split("\n"), links[:200])
+        self.assertLess(len(result), json_command.MAX_CLIPBOARD)
+        # An entry past the cap is still validated.
+        self.assertEqual(self.paste("\n".join(links + ["https://name:secret@example.invalid/"])), b"")
+        self.assertEqual(self.paste("\n".join(links + ["trailing words"])), b"")
+        # A selection that does not fit the clipboard budget is never truncated into fewer links.
+        long = [f"https://example.invalid/{i:04}/" + "x" * 500 for i in range(200)]
+        self.assertGreater(len("\n".join(long)), json_command.MAX_CLIPBOARD)
+        self.assertEqual(self.paste("\n".join(long)), b"")
+        fits = long[:json_command.MAX_CLIPBOARD // 530]
+        self.assertEqual(self.paste("\n".join(fits)).decode().split("\n"), fits)
+        self.assertEqual(self.paste(self.LINK + "\n" * json_command.MAX_CLIPBOARD), b"")
+        self.assertEqual(self.paste((self.LINK + "\n") * 100000), b"")
+        self.assertEqual(self.paste(b"x" * (8 * 1024 * 1024)), b"")
+
+    def test_failed_stalled_or_endless_clipboard_yields_nothing(self):
+        two = f"print('{self.LINK}'); print('{self.LINK}', flush=True)"
+        self.assertEqual(self.run_stub(two), f"{self.LINK}\n{self.LINK}".encode())
+        self.assertEqual(self.run_stub(two + "; sys.exit(1)"), b"")
+        self.assertEqual(self.run_stub(two + "; time.sleep(20)"), b"")
+        self.assertEqual(self.run_stub(f"while True: print('{self.LINK}', flush=True)"), b"")
+        self.assertEqual(self.run_stub("sys.stderr.write('https://example.invalid/diagnostic')"), b"")
+        (self.home / "wl-paste").unlink()
+        self.assertEqual(subprocess.check_output(
+            [sys.executable, "-I", "-S", ROOT / "json_command.py", "--paste"],
+            env={"HOME": str(self.home), "PATH": str(self.home)}, timeout=8), b"")
+        self.assertIn(b"error", subprocess.check_output(
+            [sys.executable, "-I", "-S", ROOT / "json_command.py", "--paste", "extra"],
+            env={"HOME": str(self.home), "PATH": str(self.home)}, timeout=8))
 
 
 class JsonCommandTests(unittest.TestCase):

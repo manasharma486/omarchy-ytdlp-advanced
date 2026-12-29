@@ -12,7 +12,8 @@ from urllib.parse import urlsplit
 
 HELPERS = {"main.py", "preferences.py", "extras.py", "engine.py"}
 MAX_OUTPUT = 4 * 1024 * 1024
-MAX_CLIPBOARD = 32768
+MAX_CLIPBOARD = 65536
+MAX_LINKS = 200
 PASTE_TIMEOUT = 3
 DEADLINES = {
     ("main.py", "folders"): 5,
@@ -71,13 +72,19 @@ def paste():
     try:
         raw = collect(["wl-paste", "--no-newline", "--type", "text"], PASTE_TIMEOUT,
                       limit=MAX_CLIPBOARD, require_success=True)
-        link = raw.decode("utf-8").strip()
-        if (not link or len(link) > 8192 or "\\" in link
-                or any(c.isspace() or not c.isprintable() for c in link)):
+        text = raw.decode("utf-8")
+        # Links may be separated by spaces, tabs and line breaks only.
+        if "\\" in text or any(not c.isprintable() and c not in "\t\n\r" for c in text):
             return
-        url = urlsplit(link)
-        if url.scheme in {"http", "https"} and url.hostname and url.username is None and url.port != 0:
-            sys.stdout.buffer.write(link.encode("utf-8"))
+        links = text.split()
+        for link in links:
+            if len(link) > 8192:
+                return
+            url = urlsplit(link)
+            # One rejected entry rejects the whole selection, including entries past the cap.
+            if url.scheme not in {"http", "https"} or not url.hostname or url.username is not None or url.port == 0:
+                return
+        sys.stdout.buffer.write("\n".join(links[:MAX_LINKS]).encode("utf-8"))
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
 

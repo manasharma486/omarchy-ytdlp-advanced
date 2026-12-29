@@ -1,9 +1,13 @@
-## v4.2.0 · Spotify Import and ZIP export
+## v4.3.0 · One screen, and Spotify playlists without credentials
 
-Use Tools to import your own playlist's track list, match the tracks against YouTube Music, correct candidates and export links, CSV or JSON. The optional online search needs ytmusicapi. Reading a Spotify link needs Spotify API credentials. Without them, **Open Exportify** opens the Exportify site in your browser and the panel picks up the CSV it saves from the top level of your download folder; exports from the last seven days are listed for import as well. Local imports work offline.
+The panel is redesigned around a single screen. The link field, the download list and everything you schedule are in one place; Options, Settings, Studio and match review open as sub-pages with a Back button.
 
-After a pasted Spotify link, an imported file or a picked-up export, the panel searches for the tracks and adds the confidently matched ones to the download queue with your current options. Uncertain and missing tracks wait for your review, and signed-in or custom network options must be confirmed before anything is queued. The metadata tool itself (`transfer.py`) reads and writes track lists and links only: it never downloads recordings and never queues anything.
+- **One list.** Downloading, Scheduled and Earlier replace the separate queue, history and automation tabs. Row actions are icons, with the rest behind a menu.
+- **The link field recognises what you paste.** Several links at once, or the path of a `.txt` file, become a batch. A Spotify link or the path of a `.csv` file starts the playlist import. Schedule, Record live and Subscribe are on the Download button's menu.
+- **Clear queue** removes every queued, running and paused download after one confirmation. Finished downloads stay in Earlier.
+- **Spotify playlists come from a file.** **Open Exportify** opens the Exportify site in your browser, and the panel picks up the CSV it saves in your download folder. You choose the file, the tracks are matched on YouTube Music, and the matched ones are queued. Your own CSV or JSON file works the same way. See [SPOTIFY.md](SPOTIFY.md).
 
-ZIP export packages authorized local media and optional companion files while preserving the originals. Preview the contents before saving to a new path.
+### Removed
 
-See the illustrated README for setup, privacy details and examples.
+- **Spotify sign-in and credentials.** The plugin no longer reads a playlist from a Spotify link and no longer accepts a client ID, client secret or access token. The `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` and `SPOTIFY_ACCESS_TOKEN` variables are ignored and can be unset. It makes no request to Spotify at all. Track lists imported earlier, with their matches and corrections, are kept on disk.
+- **ZIP export.**
