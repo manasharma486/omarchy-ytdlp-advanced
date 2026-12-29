@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import batch
+import download
 import jobs
 
 
@@ -83,6 +84,40 @@ class JobAdmission(unittest.TestCase):
         with self.assertRaises(ValueError):
             jobs.dispatch("add_batch", urls=[URL, "file:///tmp/test"])
         self.assertEqual(self.stored(), {})
+
+    def test_slow_validation_does_not_block_worker_writes(self):
+        # Try a second connection as each item is checked. A held write lock
+        # would give SQLITE_BUSY immediately, even during the last batch item.
+        validate = download.build_args
+        with closing(jobs._connect(self.root)) as writer:
+            writer.execute("PRAGMA busy_timeout=0")
+
+            def checked(link, options):
+                with writer:
+                    writer.execute("BEGIN IMMEDIATE")
+                    writer.execute("UPDATE settings SET concurrency=1")
+                return validate(link, options)
+
+            with patch.object(download, "build_args", side_effect=checked) as calls:
+                self.add(0)
+                jobs.dispatch("add_batch", urls=[URL + "1", URL + "2"])
+                self.assertEqual(calls.call_count, 3)
+        self.assertEqual(len(self.stored()), 3)
+
+    def test_capacity_rechecked_after_validation(self):
+        validate = download.build_args
+        self.add(0)
+        self.add(1)
+
+        def checked(link, options):
+            with patch.object(download, "build_args", validate):
+                self.add(2)
+            return validate(link, options)
+
+        with patch.object(download, "build_args", side_effect=checked):
+            with self.assertRaisesRegex(ValueError, "Queue limit"):
+                self.add(3)
+        self.assertEqual(len(self.stored()), 3)
 
     def test_competing_producers_share_last_slot(self):
         self.add(0)

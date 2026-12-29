@@ -112,7 +112,7 @@ class QueueCLI(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=ROOT)
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
-        for filename in ("main.py", "jobs.py", "captions.py"):
+        for filename in ("main.py", "jobs.py", "captions.py", "local_state.py"):
             shutil.copyfile(ROOT / filename, self.home / filename)
         (self.home / "engine.py").write_text(ENGINE)
         (self.home / "download.py").write_text(DOWNLOAD)

@@ -299,7 +299,7 @@ class Automation(unittest.TestCase):
 
     def test_parallel_ticks_submit_once(self):
         # Exercise actual subprocess boundaries with a queue stub and a shared state file.
-        for filename in ("extras.py", "download.py"):
+        for filename in ("extras.py", "download.py", "local_state.py"):
             (self.home / filename).write_bytes((extras.ROOT / filename).read_bytes())
         (self.home / "main.py").write_text(
             'import sys, json\n'

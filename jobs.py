@@ -52,11 +52,11 @@ REPORT = [
 
 
 def _connect(root):
-    root.mkdir(parents=True, mode=0o700, exist_ok=True)
-    root.chmod(0o700)
+    from local_state import private_directory, private_file
+    private_directory(root)
     file = root / "jobs.db"
-    with open(os.open(file, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as handle:
-        os.fchmod(handle.fileno(), 0o600)
+    with private_file(file, create=True):
+        pass
     db = sqlite3.connect(file, timeout=10)
     db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, pos INTEGER, data TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS settings (concurrency INTEGER)")
@@ -234,13 +234,20 @@ def _command(db, command, url=None, options=None, job_id=None, direction=None, u
         return {"concurrency": _concurrency(db)}
     if command in ("add", "add_batch"):
         from download import build_args
-        options = {} if options is None else options
-        links = [url] if command == "add" else urls
+        # Validate all inputs before taking the writer lock. Archive checks,
+        # command lookup and runtime detection can touch a slow filesystem.
+        options = {} if options is None else json.loads(json.dumps(options, allow_nan=False))
+        links = (url,) if command == "add" else tuple(urls)
+        if len(links) > MAX_PENDING:
+            raise ValueError(f"Queue limit is {MAX_PENDING} pending jobs.")
+        for link in links:
+            build_args(link, options)
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
         _require_room(db, len(links))
         position, = db.execute("SELECT coalesce(max(pos),0) FROM jobs INDEXED BY jobs_order").fetchone()
         ids = []
         for index, link in enumerate(links, 1):
-            build_args(link, options)
             job = dict(id=uuid.uuid4().hex, created=time.time(), url=link, title="", options=options)
             _reset(job)
             db.execute("INSERT INTO jobs VALUES (?, ?, ?)", (job["id"], position + index, json.dumps(job)))
@@ -431,41 +438,100 @@ def _clear_abandoned(job, group):
         os.close(rootfd)
 
 
+def _launch():
+    """Prepare on the downloader side of the session boundary, then retain this PID."""
+    sys.path.insert(0, str(Path(__file__).parent))
+    from download import build_args
+    from engine import resolve
+
+    job = json.load(sys.stdin)
+    # The downloader must never inherit the private request as stdin.
+    with open(os.devnull, "rb") as empty:
+        os.dup2(empty.fileno(), 0)
+    options = job["options"]
+    recoverable = job["recoverable"]
+    if recoverable and job.get("recovery"):
+        options = dict(options, speed=job["recovery"], fragments=1, connections=2, retries=3)
+    args = build_args(job["url"], options)
+    sleep_max = int(args[args.index("--max-sleep-interval") + 1]) if "--max-sleep-interval" in args else 0
+    external = "http,https:aria2c" in args
+    if recoverable:
+        # Never append a native stream to sparse out-of-order aria2 ranges.
+        dest = Path(options.get("dest") or Path.home() / "Downloads")
+        if not re.fullmatch(r"[0-9a-f]{32}", job["id"]):
+            raise ValueError("Invalid transfer id")
+        group = "aria2" if external else "native"
+        scratch = dest / (".madn-" + job["id"] + "-" + group)
+        owned = job.setdefault("scratch_identity", {})
+        try:
+            scratch.mkdir(mode=0o700, parents=True)
+        except FileExistsError:
+            pass
+        else:
+            owned[group] = _scratch_key(scratch.lstat())
+        info = scratch.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                or _scratch_key(info) != owned.get(group)):
+            raise ValueError("Invalid transfer folder")
+        args[-2:-2] = ["--paths", "temp:" + str(scratch)]
+    mode = options.get("mode", "video")
+    args[-2:-2] = REPORT
+    if mode in ("subtitles", "transcript"):
+        args[-2:-2] = ["--print", "after_video:MADN_SUBS:%(requested_subtitles.:.filepath)j"]
+    if mode == "thumbnail":
+        args[-2:-2] = ["--print", "before_dl:MADN_THUMB:%(thumbnails.:.filepath)j"]
+    if mode == "metadata":
+        args[-2:-2] = ["--print", "before_dl:MADN_PATH:%(infojson_filename)j"]
+    # The first record is always written by this launcher before exec. No
+    # subsequent line from the downloader can change scratch ownership.
+    state = {"external": external, "sleep": sleep_max,
+             "aria2": bool(recoverable and shutil.which("aria2c")),
+             "identity": owned[group] if recoverable else None}
+    print("MADN_SETUP:" + json.dumps(state), flush=True)
+    exe = resolve(options.get("engine", "system"))
+    os.execv(exe, [exe, *args])
+
+
+def _helper(action, request, output):
+    # Seekable anonymous input avoids filling a pipe or exposing credentials
+    # through command-line arguments. Use the installed Python interpreter.
+    with os.fdopen(os.memfd_create("madn-job"), "w+b") as payload:
+        payload.write(json.dumps(request).encode("ascii"))
+        payload.seek(0)
+        return subprocess.Popen([sys.executable, "-I", "-S", __file__, action],
+                                stdin=payload, stdout=output, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+
+
+def _cleanup():
+    # Best effort only. Never make the worker wait for a directory walk.
+    signal.alarm(15)
+    job = json.load(sys.stdin)
+    group = job["group"]
+    if not re.fullmatch(r"[0-9a-f]{32}", job["id"]) or group not in ("native", "aria2"):
+        return
+    dest = Path(job["options"]["dest"] or Path.home() / "Downloads")
+    scratch = dest / f".madn-{job['id']}-{group}"
+    try:
+        if _scratch_key(scratch.lstat()) == job["scratch_identity"].get(group):
+            scratch.rmdir()
+    except OSError:
+        pass
+    if job["recovery"]:
+        _clear_abandoned(job, "native" if group == "aria2" else "aria2")
+
+
 class Download:
     def __init__(self, job):
-        from download import build_args
-        from engine import resolve
-
         options = job["options"]
         self.recoverable = (options.get("auto_recover") and
                             options.get("mode", "video") in ("audio", "video", "video-only")
                             and not any(options.get(k) for k in ("live", "live_from_start", "playlist",
                                                                  "duration", "section", "wait_for_video")))
-        if self.recoverable and job.get("recovery"):
-            options = dict(options, speed=job["recovery"], fragments=1, connections=2, retries=3)
-        args = build_args(job["url"], options)
-        self.sleep_max = (int(args[args.index("--max-sleep-interval")+1])
-                          if "--max-sleep-interval" in args else 0)
-        self.external = "http,https:aria2c" in args
-        if self.recoverable:
-            # Never append a native stream to sparse out-of-order aria2 ranges.
-            dest = Path(options.get("dest") or Path.home() / "Downloads")
-            if not re.fullmatch(r"[0-9a-f]{32}", job["id"]):
-                raise ValueError("Invalid transfer id")
-            group = "aria2" if self.external else "native"
-            self.scratch = dest / (".madn-" + job["id"] + "-" + group)
-            owned = job.setdefault("scratch_identity", {})
-            try:
-                self.scratch.mkdir(mode=0o700, parents=True)
-            except FileExistsError:
-                pass
-            else:
-                owned[group] = _scratch_key(self.scratch.lstat())
-            info = self.scratch.lstat()
-            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
-                    or _scratch_key(info) != owned.get(group)):
-                raise ValueError("Invalid transfer folder")
-            args[-2:-2] = ["--paths", "temp:" + str(self.scratch)]
+        self.setup = False
+        self.external = self.aria2 = False
+        self.sleep_max = min(86400, _number(options.get("sleep_max") or options.get("sleep")))
+        self.mode = options.get("mode", "video")
         # Timing starts when the worker claims a due job, never while queued.
         self.waiting = bool(options.get("live") or options.get("wait_for_video"))
         self.start_limit = (LONG_IDLE_SECONDS if self.waiting or options.get("playlist") else IDLE_SECONDS)
@@ -477,25 +543,16 @@ class Download:
         self.writes = None
         self.protocol = ""
         self.inhibitor = None
-        exe = resolve(options.get("engine", "system"))
-        self.mode = options.get("mode", "video")
-        args[-2:-2] = REPORT
-        if self.mode in ("subtitles", "transcript"):
-            args[-2:-2] = ["--print", "after_video:MADN_SUBS:%(requested_subtitles.:.filepath)j"]
-        if self.mode == "thumbnail":
-            args[-2:-2] = ["--print", "before_dl:MADN_THUMB:%(thumbnails.:.filepath)j"]
-        if self.mode == "metadata":
-            args[-2:-2] = ["--print", "before_dl:MADN_PATH:%(infojson_filename)j"]
         self.paths = []
         self.buffer = b""
         self.error = ""
+        self.cleaning = False
         self.finishing = False
         self.stopping = None
         self.job = job
         job.update(status="running", phase="starting", started=time.time(), title="", paths=[], path="")
-        self.proc = subprocess.Popen([exe, *args], start_new_session=True,
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT)
+        request = {key: job[key] for key in ("id", "url", "options", "scratch_identity", "recovery") if key in job}
+        self.proc = _helper("--launch", dict(request, recoverable=self.recoverable), subprocess.PIPE)
         job.update(boot=BOOT, pid=self.proc.pid, start_ticks=_identity(self.proc.pid))
         os.set_blocking(self.proc.stdout.fileno(), False)
         if options.get("inhibit_sleep"):
@@ -512,14 +569,18 @@ class Download:
             except subprocess.TimeoutExpired:
                 self.inhibitor.terminate()
             self.inhibitor = None
-        if self.recoverable:
-            try:
-                self.scratch.rmdir()  # Keep partial files while this job can still resume.
-            except OSError:
-                pass
 
-            if self.job.get("recovery"):
-                _clear_abandoned(self.job, "native" if self.external else "aria2")
+    def _start_cleanup(self):
+        job = self.job
+        request = dict(id=job["id"], path=job["path"], recovery=job.get("recovery"),
+                       status="completed", group="aria2" if self.external else "native",
+                       options={"dest": job["options"].get("dest")},
+                       scratch_identity=job["scratch_identity"])
+        self.proc = _helper("--cleanup", request, subprocess.PIPE)
+        self.cleaning = True
+        self.deadline = min(self.deadline, time.monotonic() + 15)
+        job.update(phase="processing", speed="", speed_bps=0, eta="",
+                   pid=self.proc.pid, start_ticks=_identity(self.proc.pid))
 
     def watchdog(self):
         job = self.job
@@ -557,7 +618,7 @@ class Download:
 
     def switch(self):
         job = self.job
-        alternate = (not self.external and self.protocol in ("http", "https") and shutil.which("aria2c")
+        alternate = (not self.external and self.protocol in ("http", "https") and self.aria2
                      and not any(job["options"].get(k) for k in ("browser", "cookies_file",
                                                                   "chunk_size", "throttled_rate")))
         raise Stalled("auto" if alternate else "recovery")
@@ -565,6 +626,17 @@ class Download:
     def _line(self, line):
         job = self.job
         key, _, raw = line.partition(":")
+        if key == "MADN_SETUP" and not self.setup:
+            info = json.loads(raw)
+            self.setup = True
+            self.aria2 = info["aria2"]
+            self.external = info["external"]
+            self.sleep_max = info["sleep"]
+            if self.recoverable:
+                group = "aria2" if self.external else "native"
+                job.setdefault("scratch_identity", {})[group] = info["identity"]
+            self.last_change = time.monotonic()
+            return
         if key == "ERROR" or line.startswith("yt-dlp: error:"):
             self.error = re.sub(r'https?://\S+', '[URL]', raw.strip())[:500]
         if not key.startswith("MADN_"):
@@ -704,6 +776,13 @@ class Download:
             self.signal_group(signal.SIGKILL)
             self.proc.wait()
         code = self.proc.returncode
+        if self.cleaning:
+            if code is None and time.monotonic() < self.deadline:
+                return False
+            _stop(self)
+            if code != 0:
+                job["message"] = "Download complete. Check the destination for leftover partial files."
+            return self._complete()
         if self.finishing:
             return self._poll_completion(code)
         for _ in range(16):
@@ -741,6 +820,12 @@ class Download:
         elif self.mode in ("transcript", "subtitles", "thumbnail", "metadata"):
             self._start_completion()
             return False
+        if self.recoverable and self.setup:
+            try:
+                self._start_cleanup()
+                return False
+            except OSError:
+                job["message"] = "Download complete. Could not start partial file cleanup."
         return self._complete()
 
     def _complete(self):
@@ -812,8 +897,9 @@ def _worker(db, lock):
                     cancelled = key not in running
                     try:
                         previous = child.proc
+                        prepared = child.setup
                         done = child.tick(cancelled)
-                        if child.proc is not previous:
+                        if child.proc is not previous or child.setup != prepared:
                             transitioned.add(key)
                     except Stalled as stalled:
                         _stop(child)
@@ -917,12 +1003,15 @@ def _worker(db, lock):
 def dispatch(command, **kwargs):
     state = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"
     root = Path(state) / "madn.ytdlp"
-    with closing(_connect(root)) as db, open(
-            os.open(root / "worker.lock", os.O_CREAT | os.O_RDWR, 0o600), "r+") as lock:
+    from local_state import private_file
+    with closing(_connect(root)) as db, private_file(root / "worker.lock", create=True) as lock:
         if command == "worker":
             return _worker(db, lock)
         with db:
-            db.execute("BEGIN IMMEDIATE")
+            # Producers begin their own transaction after validating the
+            # whole request. Capacity checks and inserts stay atomic.
+            if command not in ("add", "add_batch"):
+                db.execute("BEGIN IMMEDIATE")
             result = _command(db, command, **kwargs)
             # Also recover interrupted queues after logout/crash on the next poll.
             if _has_work(db) and _claim(lock):
@@ -933,7 +1022,15 @@ def dispatch(command, **kwargs):
             return result
 
 
-if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--reveal":
+if __name__ == "__main__" and sys.argv[1:] == ["--launch"]:
+    try:
+        _launch()
+    except Exception as error:
+        print("ERROR: " + str(error).replace("\n", " ")[:500], flush=True)
+        sys.exit(1)
+elif __name__ == "__main__" and sys.argv[1:] == ["--cleanup"]:
+    _cleanup()
+elif __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--reveal":
     signal.alarm(15)
     destination = Path(sys.argv[2]).resolve(strict=True)
     folder = Path(sys.argv[3]).resolve(strict=True).parent

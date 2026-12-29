@@ -57,12 +57,11 @@ class TranscriptWorker(unittest.TestCase):
     def setUp(self):
         root = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(root)
-        self.enterContext(patch.dict(os.environ, HOME=root, XDG_STATE_HOME=root))
+        self.enterContext(patch.dict(os.environ, HOME=root, XDG_STATE_HOME=root, PATH=root))
         self.db = self.enterContext(closing(jobs._connect(self.root)))
         downloader = self.root / "yt-dlp"
         downloader.write_text(f"#!{sys.executable}\n" + DOWNLOADER)
         downloader.chmod(0o700)
-        self.enterContext(patch("engine.resolve", return_value=str(downloader)))
         (self.root / "source.vtt").write_text("WEBVTT\n\n00:00.000 --> 00:02.000\nSample text\n")
 
     def block(self, timeout):

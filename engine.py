@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -23,6 +24,8 @@ CHANNELS = ("system", *REPOS, "pinned", "custom")
 VERSION = r"\d{4}\.\d{2}\.\d{2}(?:\.\d{1,9})?"
 DIGEST = r"[0-9a-f]{64}"
 MAX_SIZE = 32 * 1024 * 1024
+MAX_SETTINGS = 128 * 1024
+LOCK_TIMEOUT = 5
 
 # Pin yt-dlp's release signing certificate from https://github.com/yt-dlp/yt-dlp/blob/master/public.key
 # (OpenPGP public key packets without ASCII armor). Rotate only after reviewing the new identity.
@@ -63,19 +66,69 @@ def _root():
     return base / "madn.ytdlp" / "engines"
 
 
-def _state():
+@contextlib.contextmanager
+def _settings_dir(*, create=False):
+    # Pin every directory, including both plugin-owned components. A renamed
+    # folder must not redirect a write halfway through a transaction.
+    path = _root()
+    if ".." in path.parts:
+        raise ValueError("Invalid engine settings path")
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+    folder = os.open("/", flags)
     try:
-        return _read_state()
-    except (ValueError, TypeError) as exc:
+        for name in path.parts[1:]:
+            if create:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(name, mode=0o700, dir_fd=folder)
+            child = os.open(name, flags, dir_fd=folder)
+            os.close(folder)
+            folder = child
+        info = os.fstat(folder)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError("Unsafe engine settings directory")
+        yield folder
+    finally:
+        os.close(folder)
+
+
+@contextlib.contextmanager
+def _settings_file(folder, name, *, lock=False):
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+    flags |= (os.O_CREAT | os.O_RDWR) if lock else os.O_RDONLY
+    fd = os.open(name, flags, 0o600, dir_fd=folder)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o022):
+            raise ValueError(f"Unsafe engine {name} file")
+        if info.st_size > (0 if lock else MAX_SETTINGS):
+            raise ValueError(f"Engine {name} file is too large")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _state(folder=None):
+    try:
+        return _read_state(folder)
+    except (ValueError, TypeError, RecursionError) as exc:
         path = _root() / "channels.json"
         raise ValueError(f"Invalid engine settings in {path}. Back up and move the file to reset. {exc}") from exc
 
 
-def _read_state():
+def _read_state(folder=None):
     try:
-        data = json.loads((_root() / "channels.json").read_text())
+        if folder is None:
+            with _settings_dir() as directory:
+                return _read_state(directory)
+        with _settings_file(folder, "channels.json") as fd:
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read(MAX_SETTINGS + 1)
     except FileNotFoundError:
         return {}
+    if len(raw) > MAX_SETTINGS:
+        raise ValueError("Engine settings are too large")
+    data = json.loads(raw)
     if not isinstance(data, dict) or any(
         name not in CHANNELS or not isinstance(rec, dict) for name, rec in data.items()
     ):
@@ -115,15 +168,23 @@ def _write(path, payload, mode):
 
 @contextlib.contextmanager
 def _edit():
-    root = _root()
-    root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    root.mkdir(mode=0o700, exist_ok=True)
-    with (root / "lock").open("a") as lock:
-        os.fchmod(lock.fileno(), 0o600)
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        data = _state()
+    with _settings_dir(create=True) as folder, _settings_file(folder, "lock", lock=True) as lock:
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Engine settings are busy. Try again shortly.") from None
+                time.sleep(.05)
+        data = _state(folder)
         yield data
-        _write(root / "channels.json", json.dumps(data).encode(), 0o600)
+        payload = json.dumps(data).encode()
+        if len(payload) > MAX_SETTINGS:
+            raise ValueError("Engine settings are too large")
+        # Both temporary file creation and rename stay in the pinned directory.
+        _write(Path(f"/proc/self/fd/{folder}/channels.json"), payload, 0o600)
 
 
 def _executable(path):

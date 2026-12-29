@@ -46,3 +46,7 @@ TXT files appear only after a complete write. A differing existing file is prese
 Inspection reports `access` from the first item's availability and `drm` when the extractor flags protected streams. A result may contain both protected and available formats. Protected formats are omitted from the picker. Recognizable membership, premium, private, login and DRM errors are classified on failed jobs as well. Results depend on extractor metadata and wording. An unknown result gives no assurance of access. Only use media you are permitted to download.
 
 Drag within queued items to change their order. The CLI accepts `up`, `down` or the new zero-based position among queued items. Other statuses keep their positions. If the job has started or a position is out of range the move is rejected.
+
+## Slow filesystems
+
+The launcher revalidates the job, prepares recovery folders and resolves the engine under the startup watchdog. The downloader inherits the same supervised process ID. Producers validate input before reserving queue capacity. Recovery cleanup runs separately with a 15-second deadline. A cleanup failure can leave partial files but keeps the completed download.
