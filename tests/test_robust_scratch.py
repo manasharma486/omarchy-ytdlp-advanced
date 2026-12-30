@@ -216,7 +216,11 @@ class Folders(unittest.TestCase):
         (legacy / "clip.part").unlink()
         self.assertEqual(self.cleanup(request)[0], 0)
         self.assertFalse(legacy.exists())
-        # The same name with another inode was made by somebody else.
+        # The same name with another inode was made by somebody else. The recorded
+        # folder is kept alive under another name, so its inode number cannot be reused.
+        legacy.mkdir(mode=0o700)
+        job["scratch_identity"] = {"native": jobs._scratch_key(legacy.stat())}
+        legacy.rename(self.dest / "moved-aside")
         legacy.mkdir(mode=0o700)
         (legacy / "other.part").write_text("unrelated")
         path, identity = jobs._prepare_scratch(job, "native")
