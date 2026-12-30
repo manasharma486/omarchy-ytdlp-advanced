@@ -140,6 +140,11 @@ def iter_jobs():
             yield job
 
 
+def _finite(value):
+    """A stored 1e999 reads back as infinity, which no reply can carry."""
+    return isinstance(value, (int, float)) and value == value and abs(value) != float("inf")
+
+
 def _summary(job):
     # Keep action targets exact. Never pass a shortened filename to Studio.
     def text(key, size):
@@ -147,14 +152,15 @@ def _summary(job):
         return value[:size] if isinstance(value, str) else ""
 
     path = job.get("path") or ""
+    options = job.get("options")  # A damaged row must not take the whole page down.
     result = {k: job.get(k, 0) for k in ("progress", "created", "finished", "speed_bps", "item", "count")
-              if isinstance(job.get(k, 0), (int, float))}
+              if _finite(job.get(k, 0))}
     result.update(id=job["id"], status=job["status"], title=text("title", 512),
                   url=text("url", 2048), phase=text("phase", 40), speed=text("speed", 64),
                   eta=text("eta", 64), error=text("error", 1024), message=text("message", 512),
                   drm=bool(job.get("drm")), access=text("access", 40),
                   path=path if isinstance(path, str) and len(path) <= 4096 else "",
-                  options={"mode": str(job.get("options", {}).get("mode", "video"))[:64]})
+                  options={"mode": str(options.get("mode", "video") if isinstance(options, dict) else "video")[:64]})
     return result
 
 
@@ -206,9 +212,11 @@ def _page(db, offset, limit, section, search):
         order = f"{_FINISHED} DESC, pos"
         if search:
             term = search.casefold()
-            db.create_function("matches_job", 4, lambda *parts: term in " ".join(str(p or "") for p in parts).casefold())
+            # As bytes: a title or file name with half a character pair is no text to SQLite.
+            db.create_function("matches_job", 4, lambda *parts: term in " ".join(
+                (p or b"").decode("utf-8", "replace") for p in parts).casefold())
             where += " AND matches_job(" + ",".join(
-                f"json_extract(data,'$.{k}')" for k in ("title", "path", "status", "url")) + ")"
+                f"CAST(json_extract(data,'$.{k}') AS BLOB)" for k in ("title", "path", "status", "url")) + ")"
     source = f"FROM jobs INDEXED BY queue_summary WHERE {where}"
     if section != "all":
         counts = _counts(db)
@@ -248,13 +256,13 @@ def _page(db, offset, limit, section, search):
         return items
     _measure(items, files)
     speed, progress = db.execute(f"""
-        SELECT sum(json_extract(data,'$.speed_bps')),
+        SELECT sum(min(max(CAST(json_extract(data,'$.speed_bps') AS INTEGER),0),1099511627776)),
                max(CASE WHEN json_extract(data,'$.phase')='downloading' THEN json_extract(data,'$.progress') END)
         FROM jobs WHERE {_STATE}='running'""").fetchone()
     latest = db.execute(f"SELECT id FROM jobs WHERE {_STATE} IN {_HISTORY} ORDER BY {_FINISHED} DESC,pos LIMIT 1").fetchone()
     return dict(items=items, offset=offset, limit=limit, total=total, pending=pending, history=history,
                 latest=latest[0] if latest else "", active=active, busy=bool(queued or active),
-                rate=speed or 0, progress=progress if active == 1 and progress else 0)
+                rate=speed or 0, progress=progress if active == 1 and _finite(progress) and progress else 0)
 
 
 def _get(db, job_id):
@@ -381,7 +389,8 @@ def _command(db, command, url=None, options=None, job_id=None, direction=None, u
         job["options"] = patched[2]
     if command in ("remove", "take"):
         # Refuse before deleting. The caller must receive the whole request.
-        if command == "take" and len(json.dumps(dict(job, paths=[]))) > MAX_TAKEN:
+        # A request that cannot be printed would be deleted and never arrive.
+        if command == "take" and len(json.dumps(dict(job, paths=[]), allow_nan=False)) > MAX_TAKEN:
             raise ValueError("Job is too large to edit")
         record = _abandoned(job)
         if record and discard is not None:
@@ -565,14 +574,20 @@ def _check_scratch(path, identity):
         os.close(fd)
 
 
+def _recorded(job, group):
+    """A damaged record names no folder."""
+    owned = job.get("scratch_identity")
+    return owned.get(group) if isinstance(owned, dict) else None
+
+
 def _prepare_scratch(job, group, made=None):
-    identity = job.get("scratch_identity", {}).get(group)
+    identity = _recorded(job, group)
     if identity is not None:
-        path = _scratch_path(job, group, identity)
         try:
+            path = _scratch_path(job, group, identity)
             _check_scratch(path, identity)
-        except (FileNotFoundError, NotADirectoryError, ValueError):
-            pass  # Removed, replaced or partially cleaned. Leave the old name alone.
+        except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError):
+            pass  # Removed, replaced, damaged or partially cleaned. Leave the old name alone.
         else:
             return path, identity
 
@@ -642,7 +657,7 @@ def _clear_abandoned(job, group):
 def _clear_scratch(job, group):
     if not re.fullmatch(r"[0-9a-f]{32}", job["id"]) or group not in ("aria2", "native"):
         return
-    expected = job.get("scratch_identity", {}).get(group)
+    expected = _recorded(job, group)
     if not expected:
         return
     try:
@@ -901,7 +916,7 @@ class Download:
         """After a stop that left the row out of the queue: drop this attempt's folder if it holds nothing."""
         job = self.job
         group = "aria2" if self.external else "native"
-        if not self.setup or not job.get("scratch_identity", {}).get(group):
+        if not self.setup or not _recorded(job, group):
             return
         request = dict(id=job["id"], path="", status="stopped", group=group,
                        options={"dest": job["options"].get("dest")},
@@ -963,7 +978,9 @@ class Download:
             self.sleep_max = info["sleep"]
             if self.scratch and info["identity"]:
                 group = "aria2" if self.external else "native"
-                job.setdefault("scratch_identity", {})[group] = info["identity"]
+                if not isinstance(job.get("scratch_identity"), dict):
+                    job["scratch_identity"] = {}  # A damaged record names no folder.
+                job["scratch_identity"][group] = info["identity"]
             else:
                 self.scratch = False  # No private folder could be made here.
             self.last_change = time.monotonic()
@@ -1187,6 +1204,18 @@ def _stop(child):
     child.proc.stdout.close()
 
 
+def _withdraw(children):
+    """Let launchers of a start that was not saved take back their folders. Never waits long."""
+    for child in children:
+        child.signal_group(signal.SIGTERM)
+    deadline = time.monotonic() + .5
+    for child in children:
+        # Keep the leader unreaped, so _stop can still signal its group.
+        while child.proc.returncode is None and time.monotonic() < deadline and not os.waitid(
+                os.P_PID, child.proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+            time.sleep(.01)
+
+
 def _recover(job):
     if job.get("boot") != BOOT:
         return
@@ -1340,14 +1369,18 @@ def _worker(db, lock):
                             return {"started": True}
             except sqlite3.OperationalError:
                 # Retry full or busy state storage without killing committed transfers.
-                for child in started.values():
-                    if child.job["id"] not in active:
-                        _stop(child)
-                        child.release()
+                unsaved = [child for child in started.values() if child.job["id"] not in active]
+                _withdraw(unsaved)
+                for child in unsaved:
+                    _stop(child)
+                    child.release()
                 delay = min(2, delay * 2)
             time.sleep(delay)
     finally:
-        for child in active.values():
+        # A start that was never saved has no row for the next worker to stop it by.
+        unsaved = [child for key, child in started.items() if key not in active]
+        _withdraw(unsaved)
+        for child in (*unsaved, *active.values()):
             _stop(child)
             child.release()
 

@@ -79,7 +79,8 @@ def paste():
             return
         links = text.split()
         for link in links:
-            if len(link) > 8192:
+            # Counted as the panel counts it, in UTF-16 units.
+            if len(link.encode("utf-16-le")) > 16384:
                 return
             url = urlsplit(link)
             # One rejected entry rejects the whole selection, including entries past the cap.

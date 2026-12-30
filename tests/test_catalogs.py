@@ -19,9 +19,16 @@ class Catalogs(unittest.TestCase):
                 self.assertEqual(set(english), set(table))
             for key in english.keys() & table.keys():
                 with self.subTest(language=path.stem, key=key):
-                    self.assertIsInstance(table[key], str)
-                    self.assertTrue(table[key].strip())
-                    self.assertCountEqual(placeholders.findall(english[key]), placeholders.findall(table[key]))
+                    # A sentence that counts is an object of plural forms, read with tn().
+                    plural = isinstance(english[key], dict)
+                    self.assertIsInstance(table[key], dict if plural else str)
+                    reference = english[key]["other"] if plural else english[key]
+                    for text in (table[key].values() if plural else [table[key]]):
+                        self.assertIsInstance(text, str)
+                        self.assertTrue(text.strip())
+                        self.assertCountEqual(placeholders.findall(reference), placeholders.findall(text))
+                    if plural:
+                        self.assertLessEqual({"one", "other"}, set(table[key]))
 
     def test_static_keys(self):
         english = json.loads((I18N / "en.json").read_text())

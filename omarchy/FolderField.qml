@@ -138,6 +138,8 @@ ColumnLayout {
     Layout.fillWidth: true
     foreground: root.foreground
     placeholderText: root.placeholder
+    // The text is an argument of the completion command on every keystroke.
+    maximumLength: 4096
     font.family: root.fontFamily
 
     onActiveFocusChanged: {

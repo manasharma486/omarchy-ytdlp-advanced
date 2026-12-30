@@ -431,7 +431,8 @@ def update_all():
             continue
         with _edit() as state:
             rec = state[channel]
-            if not rec.get("auto") or time.time() - rec.get("checked", 0) < 86400:
+            # A check time in the future comes from a clock that ran ahead. Do not wait for it.
+            if not rec.get("auto") or 0 <= time.time() - rec.get("checked", 0) < 86400:
                 continue
             rec["checked"] = time.time()
         try:

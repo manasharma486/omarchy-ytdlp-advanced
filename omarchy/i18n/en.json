@@ -315,8 +315,14 @@
   "downloads.scheduledCount": "Scheduled · %1",
   "downloads.earlier": "Earlier",
   "downloads.clearQueue": "Clear queue",
-  "downloads.clearQueueAsk": "Clear %1 downloads from the queue? The one in progress stops.",
-  "downloads.clearQueueAskIdle": "Clear %1 downloads from the queue?",
+  "downloads.clearQueueAsk": {
+    "one": "Clear %1 download from the queue? The one in progress stops.",
+    "other": "Clear %1 downloads from the queue? The one in progress stops."
+  },
+  "downloads.clearQueueAskIdle": {
+    "one": "Clear %1 download from the queue?",
+    "other": "Clear %1 downloads from the queue?"
+  },
   "downloads.keep": "Keep",
   "downloads.clearConfirm": "Clear",
   "downloads.search": "Search",

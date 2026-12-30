@@ -117,7 +117,9 @@ def run(data):
         if not isinstance(language, str) or not re.fullmatch("[a-z]{2,3}|auto", language):
             raise ValueError("Enter auto or a two- or three-letter language code")
         model = local(data.get("model"))
-        if data.get("translate") is True and model.name.lower().endswith(".en.bin"):
+        # English-only models are named *.en.bin, *.en-q5_1.bin, …; a link to one is one too.
+        if data.get("translate") is True and any(
+                re.search(r"\.en(?:[-.]|$)", name, re.I) for name in (model.name, model.resolve().name)):
             raise ValueError("Translation needs a multilingual model")
         captions.transcribe(local(data.get("source")), model, output, language,
                             data.get("translate") is True)

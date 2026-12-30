@@ -176,13 +176,17 @@ ColumnLayout {
   }
   // The field changed: keep `batchLinks` and the text in step.
   function absorb() {
-    const added = inserted(lastText, urlField.text)
+    const before = lastText
+    let added = inserted(before, urlField.text)
     lastText = urlField.text
     if (batchLinks.length > 0) {
       if (urlField.text === batchLabel) return
       // Any edit ends the batch. The label is never a link: only what the
       // user typed or pasted into it stays.
       batchLinks = []
+      // Pasted over the selected label, the whole field is new: a letter it
+      // shares with an end of the label belongs to the pasted text.
+      if (added !== "" && urlField.text.length - added.length < before.length) added = urlField.text
       lastText = added
       urlField.text = added
     }
@@ -206,9 +210,17 @@ ColumnLayout {
     setLink(source)
     return true
   }
+  // The batch in the field. The card's reply clears the field only while the
+  // batch it queued (`submittedBatch`) is still the one there.
+  property string submittedBatch: ""
+  function batchKey() { return batchFile !== "" ? "file\n" + batchFile : batchLinks.join("\n") }
   // Download now, whatever card is open.
   function download() {
-    if (kind === "batch") batchCard.submit()
+    if (kind === "batch") {
+      // Enter while the card is busy or has no preview starts nothing: the
+      // batch in flight stays the one its reply may clear.
+      if (batchCard.submit()) submittedBatch = batchKey()
+    }
     else if (!collapse() && kind === "single") submitted()
   }
   // What Enter does: the open card's action, otherwise a download.
@@ -565,7 +577,7 @@ ColumnLayout {
     home: composer.home
     foreground: composer.foreground
     onSubmitted: function(count) {
-      composer.clearLink()
+      if (composer.batchKey() === composer.submittedBatch) composer.clearLink()
       composer.batchSubmitted(count)
     }
     onFailure: message => composer.failure(message)

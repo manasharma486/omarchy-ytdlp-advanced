@@ -82,6 +82,11 @@ def store():
             if not isinstance(data, dict) or any(not isinstance(data.get(k), dict)
                                                 for k in ("presets", "rules")):
                 raise ValueError
+            if not isinstance(data.get("hidden_presets", []), list):
+                raise ValueError
+            # NaN and Infinity are read but cannot be written back. Refuse them here,
+            # or every later command would fail on save with an unrelated message.
+            json.dumps(data, allow_nan=False)
         except (ValueError, RecursionError) as exc:
             raise ValueError(f"Invalid scheduler state in {path}. Restore a backup or move this file aside.") from exc
         yield data
@@ -221,9 +226,10 @@ def process(rule, now, data, force=False):
                     return False
                 retry = True
                 if opts.get("duration"):
-                    start = previous.get("started") or previous.get("created") or now
+                    start = min(previous.get("started") or previous.get("created") or now, now)
                     end = rule.setdefault("record_until", start + int(opts["duration"]))
-                    remaining = int(end - now)
+                    # A job stamped by a clock that ran ahead must not lengthen the recording.
+                    remaining = min(int(end - now), int(opts["duration"]))
                     if remaining <= 0:
                         rule.update(enabled=False, next=None, error="Recording window ended")
                         return False
@@ -274,6 +280,9 @@ def tick(data, now):
         try:
             if not isinstance(rule, dict) or rule["id"] != rid or rule["kind"] not in (
                     "schedule", "record", "subscribe") or not isinstance(rule["options"], dict):
+                raise ValueError
+            # A damaged interval below the allowed five minutes would submit on every check.
+            if rule["every"] is not None and (not isinstance(rule["every"], int) or rule["every"] < 300):
                 raise ValueError
             changed = process(rule, now, data)
         except (KeyError, ValueError, TypeError, AttributeError, OverflowError):

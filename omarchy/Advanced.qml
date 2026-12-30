@@ -520,6 +520,7 @@ ColumnLayout {
         visible: advanced.channel === "custom" && advanced.shows("engine")
         foreground: advanced.foreground
         placeholderText: advanced.trOption("customPath")
+        maximumLength: 4096
         Accessible.name: advanced.trOption("customPath")
       }
       RowLayout {

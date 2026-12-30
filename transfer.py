@@ -47,7 +47,7 @@ COLUMNS = ("position", "title", "artists", "duration", "spotify_link", "status",
            "match_title", "match_artists", "match_link")
 SESSION_ID = re.compile(r"[0-9a-f]{16}")
 VIDEO_ID = re.compile(r"[0-9A-Za-z_-]{11}")
-CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+CONTROL = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")  # and lone surrogates: not encodable as UTF-8
 USER_DIR = re.compile(r'XDG_DOWNLOAD_DIR\s*=\s*"(.*)"')
 LINK_SOURCE = ("Spotify links are not read: nothing here contacts Spotify. Export the playlist as a CSV file, "
                "for example with Exportify (https://exportify.app/), and import that file.")
@@ -79,7 +79,8 @@ def text(value, limit=512):
 
 def number(value, cast=int):
     try:
-        return max(cast(value), cast(0))
+        found = cast(value)
+        return found if found > 0 else cast(0)  # not a number (NaN) is 0 as well
     except (TypeError, ValueError, OverflowError):
         return cast(0)
 
@@ -323,7 +324,10 @@ def import_(request, emit, cancelled):
     tracks = [track for track in tracks if track["title"]]
     if not tracks:  # a failed or empty read never replaces a saved playlist
         raise ValueError("No tracks found. The saved playlist was left unchanged.")
-    session_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
+    try:
+        session_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
+    except UnicodeEncodeError:
+        raise ValueError("The file's path is not valid UTF-8. Rename the file and import it again.") from None
     previous = read_session(session_path(session_id))
     old = {}
     for row in previous["rows"] if previous else []:
@@ -492,7 +496,7 @@ def export(request, emit, cancelled):
     if not isinstance(dest, str) or not os.path.isabs(dest) or "\0" in dest:
         raise ValueError("Use an absolute path")
     folder, name = os.path.split(os.path.normpath(dest))
-    if not name or name.startswith((".", "-")) or len(name.encode()) > 255 or CONTROL.search(name):
+    if not name or name.startswith((".", "-")) or CONTROL.search(name) or len(name.encode()) > 255:
         raise ValueError("Choose a plain file name")
     data = list(records(session["rows"]))
     skipped = 0
@@ -710,6 +714,8 @@ def main():
     def emit(event):
         with lock:
             line = json.dumps(event, ensure_ascii=False, allow_nan=False)
+            # A path that is not valid UTF-8 leaves as a JSON escape, never as a crash or raw bytes.
+            line = line.encode("utf-8", "backslashreplace").decode("utf-8")
             if isinstance(request, dict) and request.get("panel") is True and len(line.encode()) > PANEL_LIMIT:
                 raise ValueError("Playlist response exceeds the panel limit.")
             sys.stdout.write(line + "\n")

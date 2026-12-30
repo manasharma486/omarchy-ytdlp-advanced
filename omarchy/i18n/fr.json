@@ -315,8 +315,14 @@
   "downloads.scheduledCount": "Planifiés · %1",
   "downloads.earlier": "Précédents",
   "downloads.clearQueue": "Vider la file",
-  "downloads.clearQueueAsk": "Retirer %1 téléchargements de la file ? Celui en cours s’arrête.",
-  "downloads.clearQueueAskIdle": "Retirer %1 téléchargements de la file ?",
+  "downloads.clearQueueAsk": {
+    "one": "Retirer %1 téléchargement de la file ? Celui en cours s’arrête.",
+    "other": "Retirer %1 téléchargements de la file ? Celui en cours s’arrête."
+  },
+  "downloads.clearQueueAskIdle": {
+    "one": "Retirer %1 téléchargement de la file ?",
+    "other": "Retirer %1 téléchargements de la file ?"
+  },
   "downloads.keep": "Conserver",
   "downloads.clearConfirm": "Vider",
   "downloads.search": "Rechercher",

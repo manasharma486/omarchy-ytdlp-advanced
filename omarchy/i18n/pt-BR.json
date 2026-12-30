@@ -315,8 +315,14 @@
   "downloads.scheduledCount": "Agendados · %1",
   "downloads.earlier": "Anteriores",
   "downloads.clearQueue": "Limpar fila",
-  "downloads.clearQueueAsk": "Limpar %1 downloads da fila? O atual será interrompido.",
-  "downloads.clearQueueAskIdle": "Limpar %1 downloads da fila?",
+  "downloads.clearQueueAsk": {
+    "one": "Limpar %1 download da fila? O atual será interrompido.",
+    "other": "Limpar %1 downloads da fila? O atual será interrompido."
+  },
+  "downloads.clearQueueAskIdle": {
+    "one": "Limpar %1 download da fila?",
+    "other": "Limpar %1 downloads da fila?"
+  },
   "downloads.keep": "Manter",
   "downloads.clearConfirm": "Limpar",
   "downloads.search": "Buscar",

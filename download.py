@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 
 def _text(value, key, limit=1024):
-    if not isinstance(value, str) or len(value) > limit or re.search(r'[\x00-\x1f\x7f]', value):
+    if not isinstance(value, str) or len(value) > limit or re.search(r'[\x00-\x1f\x7f\ud800-\udfff]', value):
         raise ValueError(f"Invalid {key}")
     return value.strip()
 
@@ -34,9 +34,15 @@ def _refuse_spotify(url):
     """No request ever goes to Spotify, so its links never become downloader arguments."""
     text = url.strip().lower() if isinstance(url, str) else ""
     try:
-        host = (urlsplit(text).hostname or "").rstrip(".")
+        host = urlsplit(text).hostname or ""
     except ValueError:
         host = ""
+    try:
+        # The downloader sends the IDNA form: full-width letters and ideographic dots name the same host.
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        pass
+    host = host.rstrip(".")
     if (text.startswith("spotify:") or host in ("spotify.com", "spotify.link")
             or host.endswith((".spotify.com", ".spotify.link"))):
         raise ValueError(SPOTIFY_REFUSED)
@@ -258,7 +264,7 @@ def _filters(o, a):
         raise ValueError("Start date follows end date")
     for key in ("dateafter", "datebefore"):
         if o.get(key):
-            date = o.match(key, r'\d{8}')
+            date = o.match(key, r'[0-9]{8}')
             datetime.datetime.strptime(date, "%Y%m%d")
             a += ["--" + key, date]
     conditions = []
@@ -285,7 +291,7 @@ def _filters(o, a):
     if o.get("section"):
         stamp = r'(?:\d{1,5}:){0,2}\d{1,8}(?:\.\d{1,3})?'
         for part in o.text("section").split(","):
-            if not re.fullmatch(f"{stamp}-({stamp}|inf)", part):
+            if not re.fullmatch(f"{stamp}-({stamp}|inf)", part, re.ASCII):
                 raise ValueError("Use start-end time ranges")
             start, end = part.split("-")
             if _seconds(start) >= _seconds(end):

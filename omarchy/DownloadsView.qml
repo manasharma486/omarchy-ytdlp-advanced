@@ -299,8 +299,9 @@ ColumnLayout {
 
   Confirmation {
     visible: pane.confirming === "queue"
-    text: (pane.queue.active > 0 ? pane.catalog.t("downloads.clearQueueAsk") : pane.catalog.t("downloads.clearQueueAskIdle"))
-      .arg(Commons.I18n.formatNumber(pane.pending))
+    // Plural entries: "1 download", "3 downloads".
+    text: (pane.queue.active > 0 ? pane.catalog.tn("downloads.clearQueueAsk", pane.pending)
+      : pane.catalog.tn("downloads.clearQueueAskIdle", pane.pending)).arg(Commons.I18n.formatNumber(pane.pending))
     confirmLabel: pane.catalog.t("downloads.clearConfirm")
     onKept: pane.confirming = ""
     onConfirmed: {

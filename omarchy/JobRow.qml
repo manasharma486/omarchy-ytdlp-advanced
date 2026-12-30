@@ -157,7 +157,8 @@ ColumnLayout {
   function size(bytes) {
     if (!(bytes > 0)) return ""
     const mib = bytes / 1048576
-    return mib >= 1024 ? catalog.t("downloads.sizeGiB").arg(Commons.I18n.formatNumber(mib / 1024, 1))
+    // From the point where the rounded MiB figure would read "1024".
+    return mib >= 1023.5 ? catalog.t("downloads.sizeGiB").arg(Commons.I18n.formatNumber(mib / 1024, 1))
       : catalog.t("downloads.sizeMiB").arg(Commons.I18n.formatNumber(mib, mib >= 10 ? 0 : 1))
   }
 

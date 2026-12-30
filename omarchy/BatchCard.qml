@@ -24,7 +24,7 @@ import qs.Ui
 //                              ("" = keep the plain "Download")
 //        canSubmit: bool       submit() would queue something (preview done, gates confirmed)
 //        busy: bool            a preview or the queueing is running
-//   fn   submit()              queue the new links; a no-op unless canSubmit
+//   fn   submit()              queue the new links; a no-op unless canSubmit. True when it started
 //   sig  submitted(int count)  that many downloads were queued; the composer clears the field
 //        failure(string message)   queueing failed (preview problems show inside the card)
 //        cancelled()           kept for the composer's wiring; the card has no dismiss control
@@ -115,9 +115,11 @@ Card {
   function count(n) { return Commons.I18n.formatNumber(n) }
   function plan() { if (wanted || wantDisk) debounce.restart(); else debounce.stop() }
 
+  // True when the queueing started.
   function submit() {
-    if (!canSubmit || helper.running) return
+    if (!canSubmit || helper.running) return false
     run("enqueue")
+    return true
   }
 
   function run(action) {
@@ -274,8 +276,8 @@ Card {
         elide: Text.ElideNone
       }
       Label {
-        // Sign-in details typed into a link are not echoed back.
-        text: line.modelData.replace(/^https?:\/\//i, "").replace(/^[^\/?#@]*@/, "•••@")
+        // Sign-in details typed into a link are not echoed back (the host starts after the last "@").
+        text: line.modelData.replace(/^https?:\/\//i, "").replace(/^[^\/?#]*@/, "•••@")
         color: card.foreground
         muted: line.skipped
         font.strikeout: line.skipped

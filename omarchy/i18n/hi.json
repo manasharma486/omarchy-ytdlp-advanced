@@ -315,8 +315,14 @@
   "downloads.scheduledCount": "निर्धारित · %1",
   "downloads.earlier": "पहले के",
   "downloads.clearQueue": "कतार खाली करें",
-  "downloads.clearQueueAsk": "कतार से %1 डाउनलोड हटाएँ? चल रहा डाउनलोड रुक जाएगा।",
-  "downloads.clearQueueAskIdle": "कतार से %1 डाउनलोड हटाएँ?",
+  "downloads.clearQueueAsk": {
+    "one": "कतार से %1 डाउनलोड हटाएँ? चल रहा डाउनलोड रुक जाएगा।",
+    "other": "कतार से %1 डाउनलोड हटाएँ? चल रहा डाउनलोड रुक जाएगा।"
+  },
+  "downloads.clearQueueAskIdle": {
+    "one": "कतार से %1 डाउनलोड हटाएँ?",
+    "other": "कतार से %1 डाउनलोड हटाएँ?"
+  },
   "downloads.keep": "रहने दें",
   "downloads.clearConfirm": "हटाएँ",
   "downloads.search": "खोजें",

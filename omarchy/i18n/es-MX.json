@@ -315,8 +315,14 @@
   "downloads.scheduledCount": "Programadas · %1",
   "downloads.earlier": "Anteriores",
   "downloads.clearQueue": "Vaciar cola",
-  "downloads.clearQueueAsk": "¿Quitar %1 descargas de la cola? La que está en curso se detiene.",
-  "downloads.clearQueueAskIdle": "¿Quitar %1 descargas de la cola?",
+  "downloads.clearQueueAsk": {
+    "one": "¿Quitar %1 descarga de la cola? La que está en curso se detiene.",
+    "other": "¿Quitar %1 descargas de la cola? La que está en curso se detiene."
+  },
+  "downloads.clearQueueAskIdle": {
+    "one": "¿Quitar %1 descarga de la cola?",
+    "other": "¿Quitar %1 descargas de la cola?"
+  },
   "downloads.keep": "Conservar",
   "downloads.clearConfirm": "Vaciar",
   "downloads.search": "Buscar",

@@ -315,8 +315,14 @@
   "downloads.scheduledCount": "Geplant · %1",
   "downloads.earlier": "Früher",
   "downloads.clearQueue": "Warteschlange leeren",
-  "downloads.clearQueueAsk": "Warteschlange mit %1 Downloads leeren? Der laufende stoppt.",
-  "downloads.clearQueueAskIdle": "Warteschlange mit %1 Downloads leeren?",
+  "downloads.clearQueueAsk": {
+    "one": "Warteschlange mit %1 Download leeren? Der laufende stoppt.",
+    "other": "Warteschlange mit %1 Downloads leeren? Der laufende stoppt."
+  },
+  "downloads.clearQueueAskIdle": {
+    "one": "Warteschlange mit %1 Download leeren?",
+    "other": "Warteschlange mit %1 Downloads leeren?"
+  },
   "downloads.keep": "Behalten",
   "downloads.clearConfirm": "Leeren",
   "downloads.search": "Suchen",

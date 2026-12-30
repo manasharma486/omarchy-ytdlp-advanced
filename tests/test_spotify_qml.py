@@ -91,6 +91,8 @@ class Strings(Sources):
 
     def test_placeholders_are_all_filled(self):
         for key, text in self.catalogs["en"].items():
+            if isinstance(text, dict):  # a plural entry (read with tn()): its forms take the same arguments
+                text = text["other"]
             wanted = len(set(PLACEHOLDER.findall(text)))
             for match in re.finditer(r"(fill\(\w+\.)?" + re.escape(f'catalog.t("{key}")')
                                      + r"((?:\s*\.arg\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*)(,\s*\[[^\]]*\]\))?", self.all):

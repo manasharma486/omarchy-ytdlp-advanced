@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 
 NESTED = ("item", "track")  # exports of Spotify API rows wrap the track in one of these
 MAX_TRACKS = 10000
+MAX_ROWS = 10 * MAX_TRACKS  # CSV rows read, with or without a title
+MAX_COLUMNS = 1024          # header cells looked at
 MAX_FILE = 8 * 1024 * 1024
 MAX_TEXT = 512
 MAX_ARTISTS = 20
@@ -21,7 +23,7 @@ MAX_DURATION = 24 * 3600 * 1000
 ID = re.compile(r"[0-9A-Za-z]{22}")
 URI = re.compile(r"spotify:(track|playlist):([0-9A-Za-z]{22})")
 PATH = re.compile(r"/(?:intl-[a-z]{2}(?:-[a-z]{2})?/)?(track|playlist)/([0-9A-Za-z]{22})/?")
-CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")  # and lone surrogates from JSON escapes
 COLUMNS = {
     "title": ("trackname", "title", "name", "track", "song"),
     "artists": ("artistnames", "artistname", "artists", "artist"),
@@ -135,17 +137,18 @@ def parse_duration(text):
 
 
 def split_artists(text):
-    return [part for part in (clean(p) for p in text.split(";" if ";" in text else ",")) if part]
+    parts = text.split(";" if ";" in text else ",", 4 * MAX_ARTISTS)[:4 * MAX_ARTISTS]  # bounded work per cell
+    return [part for part in (clean(p) for p in parts) if part]
 
 
 def delimiter(text):
-    first = text.split("\n", 1)[0]
+    first = re.split(r"[\r\n]", text, maxsplit=1)[0]  # the header line, whatever ends it
     return max(",;\t", key=first.count)
 
 
 def columns(cells):
     """Map the Track fields to the columns of a CSV header row, by the names in COLUMNS."""
-    header = [re.sub(r"[^a-z0-9]", "", cell.lower()) for cell in cells]
+    header = [re.sub(r"[^a-z0-9]", "", cell.lower()) for cell in cells[:MAX_COLUMNS]]
     index = {}
     for field, names in COLUMNS.items():
         found = next((header.index(name) for name in names if name in header), None)
@@ -170,7 +173,9 @@ def read_csv(text):
         if "title" not in index:
             raise ValueError("CSV needs a title column such as \"Track Name\" or \"title\"")
         tracks = []
-        for row in rows:
+        for count, row in enumerate(rows):
+            if count >= MAX_ROWS:  # a file of empty rows costs as much to read as one of tracks
+                raise ValueError(f"File has more than {MAX_ROWS} rows")
             cell = {field: row[at] if at < len(row) else "" for field, at in index.items()}
             title = clean(cell["title"])
             if not title:
